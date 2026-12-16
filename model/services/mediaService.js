@@ -7,7 +7,8 @@ import puppeteer from 'puppeteer'
 import Config from '../Config.js'
 import { pluginName } from '../constant.js'
 import { debugLog } from '../debug.js'
-import { checkPublicUrl, getLinkSite, resolvePublicUrl, verifyPublicUrl } from './linkSummary.js'
+import { describeLinkError, getLinkSite, resolvePublicUrl, verifyPublicUrl } from './linkSummary.js'
+import { attachPreviewResources, MAX_PREVIEW_HEIGHT, preparePreview } from './linkPreview.js'
 
 const exec = promisify(execCallback)
 const execFile = promisify(execFileCallback)
@@ -1574,21 +1575,22 @@ class MediaService {
 
   async captureLinkPageScreenshot(url, options = {}) {
     let browser = null
+    let resources
     const files = []
     const timeoutMs = clampNumber(options.timeoutMs, 5000, 120000, 20000)
-    const waitMs = clampNumber(options.waitMs, 0, 30000, 1200)
+    const waitMs = clampNumber(options.waitMs, 0, 30000, 6000)
     const viewportWidth = clampNumber(options.width, 640, 1600, 960)
     const segmentHeight = clampNumber(options.segmentHeight, 800, 6000, 2400)
     const maxSegments = clampNumber(options.maxSegments, 1, 20, 8)
+    const preferSingle = options.preferSingle !== false
     const autoSites = Array.isArray(options.autoSites) ? new Set(options.autoSites.map(String)) : null
-    const githubFakeIp = options.githubFakeIp === true
     let targetHost = ''
 
     try {
       try {
         targetHost = new URL(String(url || '')).hostname
       } catch {}
-      const resolved = await resolvePublicUrl(url, { githubFakeIp })
+      const resolved = await resolvePublicUrl(url, options)
       const initialUrl = resolved.url
       const pinnedAddress = resolved.addresses[0]?.address
       if (!pinnedAddress) {
@@ -1596,100 +1598,72 @@ class MediaService {
       }
       targetHost = initialUrl.hostname
       browser = await this.launchBrowser({
-        args: [`--host-resolver-rules=MAP ${initialUrl.hostname} ${pinnedAddress}, EXCLUDE localhost`]
+        args: [`--host-resolver-rules=MAP ${initialUrl.hostname} ${pinnedAddress.includes(':') ? `[${pinnedAddress}]` : pinnedAddress}, MAP * ~NOTFOUND`]
       })
 
       const page = await browser.newPage()
       await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36')
       await page.setViewport({ width: viewportWidth, height: Math.min(segmentHeight, 1400), deviceScaleFactor: 1 })
       await page.setRequestInterception(true)
-      page.on('request', request => {
-        void (async () => {
-          try {
-            const target = checkPublicUrl(new URL(request.url()))
-            if (target.hostname !== initialUrl.hostname) {
-              await request.abort('blockedbyclient')
-              return
-            }
-            const isMainNavigation = request.isNavigationRequest() && request.frame() === page.mainFrame()
-            if (isMainNavigation && autoSites && !autoSites.has(getLinkSite(target))) {
-              await request.abort('blockedbyclient')
-              return
-            }
-            await request.continue()
-          } catch {
-            try {
-              await request.abort('blockedbyclient')
-            } catch {}
-          }
-        })()
-      })
-
-      await page.goto(initialUrl.href, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
-      const finalUrl = await verifyPublicUrl(page.url(), { githubFakeIp })
+      resources = await attachPreviewResources(page, initialUrl, { autoSites, proxyFakeIp: options.proxyFakeIp })
+      const response = await page.goto(initialUrl.href, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
+      if (!response?.ok()) throw Object.assign(new Error(), { code: `LINK_HTTP_${response?.status() || 0}` })
+      const maxHeight = (preferSingle ? MAX_PREVIEW_HEIGHT : segmentHeight) * maxSegments
+      const pageSize = await page.evaluate(preparePreview, { waitMs, maxHeight })
+      if (pageSize.missingStyles || pageSize.empty) {
+        throw Object.assign(new Error(), { code: pageSize.empty ? 'LINK_PREVIEW_EMPTY' : 'LINK_PREVIEW_NO_CSS' })
+      }
+      const finalUrl = await verifyPublicUrl(page.url(), options)
       if (autoSites && !autoSites.has(getLinkSite(finalUrl))) {
         throw Object.assign(new Error('自动总结跳转到了未启用的站点。'), { code: 'LINK_SITE_BLOCKED' })
       }
 
-      await page.evaluate(async delayMs => {
-        const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
-        const images = [...document.images]
-        const waitForImage = image => image.complete
-          ? Promise.resolve()
-          : new Promise(resolve => {
-            image.addEventListener('load', resolve, { once: true })
-            image.addEventListener('error', resolve, { once: true })
-          })
-        const fontsReady = document.fonts?.ready
-          ? Promise.resolve(document.fonts.ready).catch(() => {})
-          : Promise.resolve()
-        await Promise.race([
-          Promise.all([fontsReady, ...images.map(waitForImage)]),
-          delay(delayMs)
-        ])
-      }, waitMs)
-
-      const pageSize = await page.evaluate(() => {
-        const body = document.body
-        const root = document.documentElement
-        return {
-          width: Math.max(root.scrollWidth, root.offsetWidth, root.clientWidth, body?.scrollWidth || 0, body?.offsetWidth || 0),
-          height: Math.max(root.scrollHeight, root.offsetHeight, root.clientHeight, body?.scrollHeight || 0, body?.offsetHeight || 0)
-        }
-      })
       const captureWidth = Math.min(1600, Math.max(viewportWidth, Math.ceil(pageSize.width)))
       const totalHeight = Math.max(1, Math.ceil(pageSize.height))
-      const totalSegments = Math.max(1, Math.ceil(totalHeight / segmentHeight))
-      const capturedSegments = Math.min(totalSegments, maxSegments)
-
-      for (let index = 0; index < capturedSegments; index += 1) {
-        const top = index * segmentHeight
-        const height = Math.min(segmentHeight, totalHeight - top)
-        const imagePath = this.createTempMediaPath(`link_page_${index + 1}`, '.jpg')
-        await page.screenshot({
-          path: imagePath,
-          type: 'jpeg',
-          quality: 82,
-          captureBeyondViewport: true,
-          clip: { x: 0, y: top, width: captureWidth, height }
-        })
-        if (fs.existsSync(imagePath)) {
+      const capture = async (limit, balance) => {
+        const totalSegments = Math.ceil(totalHeight / limit)
+        // Avoid a tiny last image unless the user chose fixed-height slices.
+        const step = balance && totalSegments <= maxSegments ? Math.ceil(totalHeight / totalSegments) : limit
+        for (let index = 0; index < Math.min(totalSegments, maxSegments); index++) {
+          const top = index * step
+          const imagePath = this.createTempMediaPath(`link_page_${index + 1}`, '.jpg')
           files.push(imagePath)
-        } else {
-          this.cleanupFile(imagePath)
+          await page.screenshot({
+            path: imagePath,
+            type: 'jpeg',
+            quality: 82,
+            captureBeyondViewport: true,
+            clip: { x: 0, y: top, width: captureWidth, height: Math.min(step, totalHeight - top) }
+          })
+          if (!fs.statSync(imagePath).size) throw Object.assign(new Error(), { code: 'LINK_PREVIEW_EMPTY' })
+        }
+        return totalSegments
+      }
+
+      let totalSegments
+      if (preferSingle && totalHeight > segmentHeight) {
+        try {
+          const limit = Math.min(MAX_PREVIEW_HEIGHT, Math.floor(20_000_000 / captureWidth))
+          totalSegments = await capture(limit, true)
+        } catch (error) {
+          this.cleanupFiles(files.splice(0))
+          logger.warn(`[${pluginName}] 网页长图截取失败（${targetHost}），改为分段截图：${describeLinkError(error)}`)
         }
       }
+      totalSegments ??= await capture(segmentHeight, false)
 
       return {
         files,
-        truncated: capturedSegments < totalSegments,
+        truncated: files.length < totalSegments,
         totalSegments,
         capturedSegments: files.length,
         finalUrl: finalUrl.href
       }
     } catch (error) {
       this.cleanupFiles(files)
-      logger.warn(`[${pluginName}] 网页长截图失败（${targetHost || '未知站点'}）：${error?.code || error?.name || 'Error'}`)
+      const reason = /net::(ERR_[A-Z0-9_]+)/.exec(error?.message || '')?.[1] || describeLinkError(error)
+      const detail = resources?.failures.size ? `；资源：${[...resources.failures].join('、')}` : ''
+      logger.warn(`[${pluginName}] 网页长截图失败（${targetHost || '未知站点'}）：${reason}${detail}`)
       return {
         files: [],
         truncated: false,
@@ -1697,6 +1671,7 @@ class MediaService {
         capturedSegments: 0
       }
     } finally {
+      await resources?.close()
       if (browser) {
         await browser.close()
       }

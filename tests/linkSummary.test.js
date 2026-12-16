@@ -76,6 +76,38 @@ test('browser-facing URL validation reuses the public DNS policy', async t => {
   await assert.rejects(verifyPublicUrl('https://example.org/article'), { code: 'LINK_DNS_NON_PUBLIC' })
 })
 
+test('proxy mode supports HTTPS pages without widening automatic triggers or allowing private addresses', async t => {
+  let address = '198.19.10.20'
+  t.mock.method(dns, 'lookup', (_host, _options, callback) => callback(null, [{ address, family: 4 }]))
+  const policy = { proxyFakeIp: true }
+  for (const target of ['https://www.v2ex.com/t/1265201', 'https://campus.example.org/article']) {
+    await assert.rejects(verifyPublicUrl(target, { githubFakeIp: true }), { code: 'LINK_DNS_FAKE_IP' })
+    assert.equal((await verifyPublicUrl(target, policy)).href, target)
+    await assert.rejects(verifyPublicUrl(target.replace('https:', 'http:'), policy), { code: 'LINK_DNS_FAKE_IP' })
+  }
+  assert.equal(matchLinkSummary({ ...event, msg: 'https://campus.example.org/article' }, { ...auto, ...policy }), null)
+  await assert.rejects(verifyPublicUrl('https://example.org:8080/', policy), { code: 'LINK_URL_BLOCKED' })
+  address = '192.168.1.2'
+  await assert.rejects(verifyPublicUrl('https://example.org/', policy), { code: 'LINK_DNS_NON_PUBLIC' })
+})
+
+test('large HTML pages use their own response limit without changing the model text limit', async t => {
+  const target = new URL('https://mp.weixin.qq.com/s/test')
+  const html = `<script>${'x'.repeat(3 * 1024 * 1024)}</script><article id="js_content">${'正文'.repeat(700)}</article>`
+  const fetch = t.mock.method(undici, 'fetch', async () => new Response(html, { headers: { 'content-type': 'text/html' } }))
+  const result = await readLink(target, 1000)
+  assert.equal(result.text.length, 1000)
+  assert.equal(result.truncated, true)
+  await assert.rejects(readLink(target, 1000, undefined, { maxPageMiB: 3 }), error =>
+    error.code === 'LINK_TOO_LARGE' && describeLinkError(error).includes('3 MiB'))
+  fetch.mock.mockImplementationOnce(async () => new Response(html.slice(-500), {
+    headers: { 'content-type': 'text/html', 'content-length': String(9 * 1024 * 1024) }
+  }))
+  await assert.rejects(readLink(target, 1000), { code: 'LINK_TOO_LARGE', limitMiB: 8 })
+  assert.match(describeLinkError({ cause: { code: 'CERT_HAS_EXPIRED' } }), /有效期/)
+  assert.match(describeLinkError({ code: 'ERR_TLS_CERT_ALTNAME_INVALID' }), /域名不匹配/)
+})
+
 const githubBody = `<article class="markdown-body">${'项目说明'.repeat(30)}</article>`
 
 test('GitHub proxy mode is opt-in, prefers public DNS and checks the actual host on each redirect', async t => {
@@ -230,7 +262,10 @@ test('failed page and README reads log nested causes without URL secrets, model 
   const log = warn.mock.calls[0].arguments[0]
   assert.match(log, /LINK_DNS_FAKE_IP.*LINK_HTTP_403.*Fake-IP/)
   assert.doesNotMatch(log, /private|secret/)
-  assert.equal(read.mock.calls[0].arguments[3], false)
+  const policy = read.mock.calls[0].arguments[3]
+  assert.equal(policy.githubFakeIp, false)
+  assert.equal(policy.proxyFakeIp, false)
+  assert.equal(policy.maxPageMiB, 8)
   for (const fn of [api, charge, reply]) assert.equal(fn.mock.callCount(), 0)
 })
 
@@ -336,6 +371,10 @@ test('webpage preview quotes the source before the model, then clears screenshot
   assert.equal(preview.arguments[0][1].type, 'image')
   assert.equal(preview.arguments[0][1].file, imagePath)
   assert.equal(capture.mock.calls[0].arguments[0].href, `${url}/issues/1`)
+  assert.equal(capture.mock.calls[0].arguments[1].preferSingle, true)
+  assert.equal(capture.mock.calls[0].arguments[1].proxyFakeIp, false)
+  assert.equal(JSON.parse(api.mock.calls[0].arguments[0]).text, article.text)
+  assert.ok(!api.mock.calls[0].arguments[0].includes('test.png'))
   assert.equal(cleanupFiles.mock.callCount(), 1)
   assert.deepEqual(cleanupFiles.mock.calls[0].arguments[0], [imagePath])
 })
@@ -415,10 +454,15 @@ test('Guoba saves and reloads the selected groups, sites and separate item price
   const { configInfo } = supportGuoba()
   assert.ok(configInfo.schemas.some(field => field.field === 'linkSummary.autoEnabled'))
   assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.githubFakeIp').defaultValue, false)
+  assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.proxyFakeIp').defaultValue, false)
+  assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.maxPageMiB').defaultValue, 8)
   assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.screenshot.enabled').defaultValue, true)
+  assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.screenshot.preferSingle').defaultValue, true)
   const saved = await configInfo.setConfigData({
     'linkSummary.groups': ['12345', '12345'], 'linkSummary.sites': ['github'],
     'linkSummary.autoEnabled': true, 'linkSummary.githubFakeIp': true,
+    'linkSummary.proxyFakeIp': true, 'linkSummary.maxPageMiB': 12,
+    'linkSummary.screenshot.preferSingle': false, 'linkSummary.screenshot.waitMs': 9000,
     'linkSummary.screenshot.maxSegments': 12, 'linkSummary.screenshot.enabled': false,
     'linkSummaryBilling.defaultCostFavor': 5
   }, { Result: { ok: () => true, error: msg => assert.fail(msg) } })
@@ -429,6 +473,11 @@ test('Guoba saves and reloads the selected groups, sites and separate item price
   assert.deepEqual(config.linkSummary.sites, ['github'])
   assert.equal(config.linkSummary.autoEnabled, true)
   assert.equal(config.linkSummary.githubFakeIp, true)
+  assert.equal(config.linkSummary.proxyFakeIp, true)
+  assert.equal(config.linkSummary.maxPageMiB, 12)
+  assert.equal(config.linkSummary.screenshot.preferSingle, false)
+  assert.equal(config.linkSummary.screenshot.waitMs, 9000)
+  assert.equal(Config.get('fileRequest.longImageAutoSplit.enabled'), true)
   assert.equal(config.linkSummary.screenshot.maxSegments, 12)
   assert.equal(config.linkSummary.screenshot.enabled, false)
   assert.equal(config.linkSummaryBilling.defaultCostFavor, 5)

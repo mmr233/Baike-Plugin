@@ -2947,7 +2947,8 @@ class BaikeService {
         screenshot = await this.mediaService.captureLinkPageScreenshot(url, {
           ...screenshotConfig,
           autoSites: options.autoSites,
-          githubFakeIp: config.githubFakeIp === true
+          githubFakeIp: config.githubFakeIp === true,
+          proxyFakeIp: config.proxyFakeIp === true
         }) || { files: [] }
         screenshotFiles = Array.isArray(screenshot.files)
           ? screenshot.files.filter(file => file && fs.existsSync(file))
@@ -3029,7 +3030,7 @@ class BaikeService {
     let article
     let failure = '未能读取公开网页正文，请检查链接或引用正文使用「总结」。'
     try {
-      article = await this.readLink(url, config.maxChars, manual ? undefined : config.sites, config.githubFakeIp)
+      article = await this.readLink(url, config.maxChars, manual ? undefined : config.sites, config)
       failure = '网页总结支付失败，请稍后重试。'
       payment = await this.linkBillingService.charge(e, { feature: manual ? 'manualLink' : 'autoLink' })
       if (payment.reason === 'missingContext') payment.reason = 'master'

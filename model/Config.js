@@ -887,16 +887,19 @@ const DEFAULT_CONFIG = {
     enabled: true,
     autoEnabled: false,
     githubFakeIp: false,
+    proxyFakeIp: false,
     groups: [],
     sites: ['weixin', 'zhihu', 'github', 'arxiv', 'sspai', 'v2ex', 'chinadaily', 'bilibili'],
+    maxPageMiB: 8,
     maxChars: 16000,
     screenshot: {
       enabled: true,
+      preferSingle: true,
       width: 960,
       segmentHeight: 2400,
       maxSegments: 8,
       timeoutMs: 20000,
-      waitMs: 1200
+      waitMs: 6000
     }
   },
   linkSummaryBilling: {

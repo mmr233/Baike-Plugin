@@ -27,7 +27,16 @@ export const linkSummarySchema = enhanceSchemas([
   },
   {
     field: 'linkSummary.githubFakeIp', label: 'GitHub Fake-IP 兼容', component: 'Switch', defaultValue: false,
-    bottomHelpMessage: '仅在可信 Fake-IP 代理环境且日志出现 LINK_DNS_FAKE_IP 时开启。只放行 GitHub HTTPS 页面与内置 README 接口的 198.18.0.0/15 地址，证书与其余公网校验仍会执行。'
+    bottomHelpMessage: '沿用旧版范围，仅 GitHub HTTPS 页面和内置 README 接口使用代理地址。截图资源或其他网站也使用 Fake-IP 时，请改用下方通用开关。'
+  },
+  {
+    field: 'linkSummary.proxyFakeIp', label: '代理 Fake-IP 兼容（仅 HTTPS）', component: 'Switch', defaultValue: false,
+    bottomHelpMessage: '仅在服务器使用可信 Fake-IP 代理且日志出现 LINK_DNS_FAKE_IP 时开启。允许任意 HTTPS 网页及截图资源使用 198.18.0.0/15，无需再单独开启 GitHub 兼容。仍优先公网地址并校验证书，不改变自动总结的触发范围。'
+  },
+  {
+    field: 'linkSummary.maxPageMiB', label: '网页下载上限（MiB）', component: 'InputNumber', defaultValue: 8,
+    bottomHelpMessage: '限制读取网页时的响应大小，包含 HTML、内联样式和脚本，解压后也会检查。公众号等页面出现 LINK_TOO_LARGE 时可适当调高。数值越大越占内存，不改变发给模型的字数。',
+    componentProps: { min: 1, max: 16, step: 1 }
   },
   {
     field: 'linkSummary.maxChars', label: '网页正文上限', component: 'InputNumber', defaultValue: 16000,
@@ -40,13 +49,17 @@ export const linkSummarySchema = enhanceSchemas([
     bottomHelpMessage: '正文读取成功并确认可用后，先引用原链接发送从页首向下的截图与阅读信息；关闭后只发送“正在总结”的文字提示。截图不进入模型上下文、不单独计费，也不会写入缓存。'
   },
   {
+    field: 'linkSummary.screenshot.preferSingle', label: '优先发送一张长图', component: 'Switch', defaultValue: true,
+    bottomHelpMessage: '尽量用一张长图展示完整网页。页面超过单张尺寸上限时用尽量少的长图，长图截取失败时改为分段截图。关闭后始终按下方分段高度截图。不影响识图模型的长图自动拆分。'
+  },
+  {
     field: 'linkSummary.screenshot.width', label: '截图页面宽度', component: 'InputNumber', defaultValue: 960,
     bottomHelpMessage: '控制浏览器渲染网页时的视口宽度，影响截图清晰度和文件体积。较大的数值更清楚，但发送更慢、图片更大。',
     componentProps: { min: 640, max: 1600, step: 40 }
   },
   {
-    field: 'linkSummary.screenshot.segmentHeight', label: '单张截图高度', component: 'InputNumber', defaultValue: 2400,
-    bottomHelpMessage: '网页会从顶部向下按此高度切成多张图片发送。较小更适合 QQ 浏览，较大能减少图片张数。',
+    field: 'linkSummary.screenshot.segmentHeight', label: '分段截图高度', component: 'InputNumber', defaultValue: 2400,
+    bottomHelpMessage: '仅在关闭单图优先或长图截取失败时生效。网页从顶部按此高度分段，数值越大，图片张数越少。',
     componentProps: { min: 800, max: 6000, step: 200 }
   },
   {
@@ -60,8 +73,8 @@ export const linkSummarySchema = enhanceSchemas([
     componentProps: { min: 5000, max: 120000, step: 1000 }
   },
   {
-    field: 'linkSummary.screenshot.waitMs', label: '截图资源等待（毫秒）', component: 'InputNumber', defaultValue: 1200,
-    bottomHelpMessage: '页面主文档打开后，额外等待图片和字体加载的时间。数值越大截图更完整，但用户看到预览的时间也会更晚。',
+    field: 'linkSummary.screenshot.waitMs', label: '截图资源等待（毫秒）', component: 'InputNumber', defaultValue: 6000,
+    bottomHelpMessage: '在截图范围内滚动加载图片，等待样式、字体及页面高度稳定，提前就绪就提前截图。弱网可设为 6000 至 10000 毫秒，设为 0 跳过额外等待。关键样式缺失时只发送文字进度，仍会继续总结。',
     componentProps: { min: 0, max: 30000, step: 100 }
   },
   { component: 'Divider', label: '网页总结计费', componentProps: { orientation: 'left', plain: true } },

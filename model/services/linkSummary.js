@@ -15,7 +15,7 @@ export const LINK_SITES = {
 const MANUAL_PREFIX = '总结\\s*(?:[+＋]\\s*)?'
 export const LINK_SUMMARY_REG = `^(?:${MANUAL_PREFIX})?[Hh][Tt][Tt][Pp][Ss]?://`
 const COMMAND = new RegExp(`^${MANUAL_PREFIX}(?=https?://)`, 'i')
-const MAX_BYTES = 3 * 1024 * 1024
+const MIB = 1024 * 1024
 const READ_ERROR = '未能读取公开网页正文，请检查链接或直接引用正文使用「总结」。'
 const README_TYPE = 'application/vnd.github.html+json'
 
@@ -44,7 +44,16 @@ export function describeLinkError(error) {
   const detail = error?.code === 'LINK_GITHUB_README_FAILED' && error instanceof AggregateError
     ? `仓库首页：${linkErrorCodes(error.errors[0])}；README 接口：${linkErrorCodes(error.errors[1])}`
     : linkErrorCodes(error)
-  return detail.includes('LINK_DNS_FAKE_IP') ? `${detail}（DNS 返回 198.18.0.0/15，请检查代理 Fake-IP 设置）` : detail
+  const hints = []
+  if (detail.includes('LINK_DNS_FAKE_IP')) hints.push('DNS 返回 198.18.0.0/15，可信代理环境可在锅巴「网页总结」开启「代理 Fake-IP 兼容（仅 HTTPS）」')
+  if (detail.includes('LINK_TOO_LARGE')) {
+    const limit = [error, ...(error instanceof AggregateError ? error.errors : [])].find(err => err?.code === 'LINK_TOO_LARGE')?.limitMiB
+    hints.push(`网页响应超过${Number.isInteger(limit) ? ` ${limit} MiB ` : ''}上限，请检查锅巴「网页下载上限」`)
+  }
+  if (/CERT_HAS_EXPIRED|CERT_NOT_YET_VALID/.test(detail)) hints.push('证书不在有效期内，请检查证书日期与服务器时间')
+  if (/SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT|CERT_UNTRUSTED/.test(detail)) hints.push('证书链不受信任，请检查站点中间证书或服务器信任的 CA')
+  if (detail.includes('ERR_TLS_CERT_ALTNAME_INVALID')) hints.push('证书与访问域名不匹配')
+  return hints.length ? `${detail}（${hints.join('；')}）` : detail
 }
 
 export function getLinkSite(url) {
@@ -54,24 +63,26 @@ export function getLinkSite(url) {
 export function checkPublicUrl(url) {
   const host = url.hostname.replace(/\.$/, '')
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port ||
-    !host.includes('.') || isIP(host) || host.startsWith('[') || /(?:^|\.)(?:local|localhost|internal)$/.test(host)) {
+    !host.includes('.') || isIP(host) || !/^[\w.-]+$/.test(host) || /(?:^|\.)(?:local|localhost|internal)$/.test(host)) {
     throw readError('LINK_URL_BLOCKED', '只支持使用标准端口的公开 HTTP(S) 网页。')
   }
   url.hash = ''
   return url
 }
 
-// Resolve a URL through the same public-address policy used by the text reader.
+function allowsFakeIp(url, options, readme = false) {
+  if (url.protocol !== 'https:') return false
+  if (options.proxyFakeIp === true) return true
+  return options.githubFakeIp === true && (readme ? url.hostname === 'api.github.com' : getLinkSite(url) === 'github')
+}
+
 // Consumers that own their own networking stack can pin the returned address.
-export async function resolvePublicUrl(value, { githubFakeIp = false } = {}) {
+export async function resolvePublicUrl(value, options = {}) {
   const url = value instanceof URL ? new URL(value.href) : new URL(String(value || ''))
   checkPublicUrl(url)
 
   const { default: ipaddr } = await import('ipaddr.js')
-  const trustedGithubHost = githubFakeIp && url.protocol === 'https:' && getLinkSite(url) === 'github'
-    ? url.hostname
-    : null
-  const lookup = publicLookup(ipaddr, trustedGithubHost)
+  const lookup = publicLookup(ipaddr, allowsFakeIp(url, options))
 
   const addresses = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(readError('LINK_DNS_TIMEOUT')), 5000)
@@ -124,7 +135,7 @@ export function matchLinkSummary(event, config) {
 }
 
 // Validate the addresses used by the socket itself, including after redirects.
-function publicLookup(ipaddr, fakeIpHost) {
+function publicLookup(ipaddr, allowFakeIp) {
   const fakeRange = ipaddr.parse('198.18.0.0')
   return (hostname, options, callback) => {
     dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
@@ -139,7 +150,7 @@ function publicLookup(ipaddr, fakeIpHost) {
           fake.push(entry)
         }
       }
-      if (!allowed.length && hostname === fakeIpHost) allowed.push(...fake)
+      if (!allowed.length && allowFakeIp) allowed.push(...fake)
       if (!allowed.length) return callback(readError(fake.length ? 'LINK_DNS_FAKE_IP' : 'LINK_DNS_NON_PUBLIC'))
       if (options.all) return callback(null, allowed)
       callback(null, allowed[0].address, allowed[0].family)
@@ -147,13 +158,35 @@ function publicLookup(ipaddr, fakeIpHost) {
   }
 }
 
-async function fetchPage(url, signal, githubFakeIp, readme = false) {
+export async function createLinkDispatcher(allowFakeIp) {
   const [{ default: undici }, { default: ipaddr }] = await Promise.all([import('undici'), import('ipaddr.js')])
-  const trusted = readme ? url.hostname === 'api.github.com' : getLinkSite(url) === 'github'
-  const fakeIpHost = githubFakeIp && trusted && url.protocol === 'https:' ? url.hostname : null
-  const dispatcher = new undici.Agent({
-    connect: { lookup: publicLookup(ipaddr, fakeIpHost), timeout: 10000, rejectUnauthorized: true }
+  return new undici.Agent({
+    connections: 8,
+    connect: { lookup: publicLookup(ipaddr, allowFakeIp), timeout: 10000, rejectUnauthorized: true }
   })
+}
+
+export async function readLimitedBody(response, limitMiB, onChunk) {
+  const maxBytes = limitMiB * MIB
+  const tooLarge = () => Object.assign(readError('LINK_TOO_LARGE'), { limitMiB })
+  if (Number(response.headers.get('content-length')) > maxBytes) {
+    await response.body?.cancel()
+    throw tooLarge()
+  }
+  const chunks = []
+  let size = 0
+  for await (const chunk of response.body || []) {
+    size += chunk.length
+    onChunk?.(chunk.length)
+    if (size > maxBytes) throw tooLarge()
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, size)
+}
+
+async function fetchPage(url, signal, options, readme = false) {
+  const { default: undici } = await import('undici')
+  const dispatcher = await createLinkDispatcher(allowsFakeIp(url, options, readme))
   try {
     const response = await undici.fetch(url, {
       redirect: 'manual', dispatcher, signal,
@@ -174,15 +207,8 @@ async function fetchPage(url, signal, githubFakeIp, readme = false) {
     if (!(readme ? [README_TYPE, 'text/html'] : ['text/html', 'text/plain', 'application/xhtml+xml']).includes(mime)) {
       throw readError('LINK_UNSUPPORTED_TYPE')
     }
-    if (Number(response.headers.get('content-length')) > MAX_BYTES) throw readError('LINK_TOO_LARGE')
-    const chunks = []
-    let size = 0
-    for await (const chunk of response.body || []) {
-      size += chunk.length
-      if (size > MAX_BYTES) throw readError('LINK_TOO_LARGE')
-      chunks.push(chunk)
-    }
-    const bytes = Buffer.concat(chunks)
+    const limitMiB = Math.max(1, Math.min(16, Math.floor(Number(options.maxPageMiB) || 8)))
+    const bytes = await readLimitedBody(response, limitMiB)
     const charset = /charset\s*=\s*["']?([\w-]+)/i.exec(type + ' ' + bytes.toString('latin1', 0, 1024))?.[1]
     return { html: new TextDecoder(charset || 'utf-8').decode(bytes), plain: mime === 'text/plain' }
   } finally {
@@ -190,17 +216,22 @@ async function fetchPage(url, signal, githubFakeIp, readme = false) {
   }
 }
 
-export async function readLink(url, maxChars, autoSites, githubFakeIp = false) {
+export async function readLink(url, maxChars, autoSites, options = {}) {
   const signal = AbortSignal.timeout(18000)
   const github = getLinkSite(url) === 'github'
-  const allowFakeIp = githubFakeIp === true && url.protocol === 'https:' && github
+  // Older callers pass only the GitHub opt-in as the fourth argument.
+  const policy = {
+    githubFakeIp: (options === true || options.githubFakeIp === true) && url.protocol === 'https:' && github,
+    proxyFakeIp: options.proxyFakeIp === true,
+    maxPageMiB: options.maxPageMiB
+  }
   // Never substitute a repository README for a file, issue, PR or other page.
   const repo = github && /^\/([\w-]+\/[\w.-]+)\/?$/.exec(url.pathname)?.[1]
   for (let redirects = 0; redirects <= 4; redirects += 1) {
     checkPublicUrl(url)
     if (autoSites && !autoSites.includes(getLinkSite(url))) throw readError('LINK_SITE_BLOCKED')
     try {
-      const page = await fetchPage(url, signal, allowFakeIp)
+      const page = await fetchPage(url, signal, policy)
       if (page.location) {
         url = new URL(page.location, url)
         continue
@@ -213,7 +244,7 @@ export async function readLink(url, maxChars, autoSites, githubFakeIp = false) {
       if (!repo || redirects > 0 || signal.aborted) throw error
       const api = new URL(`https://api.github.com/repos/${repo}/readme`)
       try {
-        const { html } = await fetchPage(api, signal, allowFakeIp, true)
+        const { html } = await fetchPage(api, signal, policy, true)
         const article = await extractArticle(html, url, maxChars)
         return { ...article, title: `GitHub - ${repo}`, scope: 'README', pageUrl: url.href }
       } catch (fallbackError) {
