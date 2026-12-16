@@ -5,6 +5,8 @@ import { debugLog } from '../debug.js'
 import { sleep } from '../../utils/common.js'
 import { getVisibleName } from '../../utils/text.js'
 
+const SUMMARY_TEXT_LIMIT = 800
+
 function clampInteger(value, min, max, fallback) {
   const numeric = Number(value)
   if (!Number.isFinite(numeric)) {
@@ -1124,7 +1126,7 @@ class MessageService {
     return null
   }
 
-  normalizeSummaryTextPart(text = '', maxLength = 800) {
+  normalizeSummaryTextPart(text = '', maxLength = SUMMARY_TEXT_LIMIT) {
     const normalized = String(text || '').replace(/\s+/g, ' ').trim()
     if (!normalized) {
       return ''
@@ -2455,6 +2457,9 @@ class MessageService {
       } else {
         result.text = texts.join(' ')
       }
+      // Only complete text segments are safe to compare; truncated prefixes and media previews can coincide.
+      result.isPlainText = list.length > 0 && list.length === result.contents.length
+        && result.contents.every(part => part.type === 'text' && part.text.length <= SUMMARY_TEXT_LIMIT)
     } catch (error) {
       logger.error(`[百科查询] 解析群消息失败：${error.message}`)
     }
@@ -2505,6 +2510,7 @@ class MessageService {
         time: parsed.time ? new Date(parsed.time * 1000).toLocaleString('zh-CN') : '',
         timestamp: parsed.time,
         text: parsed.text,
+        isPlainText: parsed.isPlainText,
         user_id: parsed.user_id,
         replyToId: parsed.replyToId,
         contents: parsed.contents || []

@@ -1493,26 +1493,81 @@ class BaikeService {
     }
   }
 
-  getCompactGroupMessageTexts(formattedMessages = [], options = {}) {
-    const botUserId = String(options.botProfile?.userId || '').trim()
-    return (formattedMessages || [])
-      .map((item, index) => {
-        const time = item.timestamp
-          ? new Date(item.timestamp * 1000).toLocaleTimeString('zh-CN', {
-              hour: '2-digit',
-              minute: '2-digit',
-              hour12: false
-            })
-          : String(item.time || '').slice(0, 16)
-        const userId = String(item.user_id || '').trim()
-        const nickname = botUserId && userId === botUserId
-          ? '我(机器人)'
-          : String(item.nickname || item.card || userId || '未知成员').trim()
-        const text = String(item.text || '').replace(/\s+/g, ' ').trim()
-        return text ? `[消息#${index + 1}] [${time}] [${userId}] ${nickname}: ${text}` : ''
+  getRepeatCompressionConfig(config = Config.get('chatSummary.repeatCompression', {})) {
+    return {
+      enabled: config?.enabled !== false,
+      windowSeconds: clampIntegerValue(config?.windowSeconds, 1, 600, 120),
+      minCount: clampIntegerValue(config?.minCount, 2, 20, 3)
+    }
+  }
+
+  buildGroupMessageInput(formattedMessages, botProfile, repeatCompression) {
+    const botUserId = String(botProfile?.userId || '').trim()
+    const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+    const lines = []
+    const windows = new Map()
+    const repeatedMessages = new Set()
+    let groupCount = 0
+    let savedChars = 0
+
+    const fold = rows => {
+      if (rows.length < repeatCompression.minCount) return
+      const first = rows[0]
+      const senders = new Map()
+      let originalLength = 0
+      for (const row of rows) {
+        const id = row.item.user_id
+        if (!senders.has(id)) senders.set(id, { name: row === first ? '首发' : row.sender, count: 0 })
+        senders.get(id).count += 1
+        if (row !== first) originalLength += lines[row.index].length + 1
+      }
+
+      const counts = senders.size > 1
+        ? `：${[...senders.values()].map(({ name, count }) => count > 1 ? `${name}×${count}` : name).join('、')}`
+        : ''
+      const overview = `\n[复读概览 至${rows.at(-1).time}，${senders.size}人${rows.length}条含首条${counts}]`
+      if (overview.length >= originalLength) return
+
+      // Keep original indices: highlight lookup uses message_index against the uncompressed history.
+      lines[first.index] += overview
+      for (const row of rows) {
+        repeatedMessages.add(row.item)
+        if (row !== first) lines[row.index] = ''
+      }
+      groupCount += 1
+      savedChars += originalLength - overview.length
+    }
+
+    for (const [index, item] of formattedMessages.entries()) {
+      const time = item.timestamp
+        ? timeFormat.format(item.timestamp * 1000)
+        : String(item.time || '').slice(0, 16)
+      const userId = String(item.user_id || '').trim()
+      const nickname = botUserId && userId === botUserId
+        ? '我(机器人)'
+        : String(item.nickname || item.card || userId || '未知成员').trim()
+      const sender = `[${userId}] ${nickname}`
+      const text = String(item.text || '').replace(/\s+/g, ' ').trim()
+      lines.push(text ? `[消息#${index + 1}] [${time}] ${sender}: ${text}` : '')
+      if (!repeatCompression.enabled || !item.isPlainText || !text || !userId || !(item.timestamp > 0)) continue
+
+      let rows = windows.get(text)
+      if (!rows || item.timestamp - rows[0].item.timestamp > repeatCompression.windowSeconds) {
+        if (rows) fold(rows)
+        rows = []
+        windows.set(text, rows)
+      }
+      rows.push({ item, index, time, sender })
+    }
+    for (const rows of windows.values()) fold(rows)
+    if (repeatCompression.enabled) {
+      debugLog('summary.repeat', '复读消息合并完成', {
+        groupCount,
+        foldedCount: repeatedMessages.size - groupCount,
+        savedChars
       })
-      .filter(Boolean)
-      .join('\n')
+    }
+    return { messageTexts: lines.filter(Boolean).join('\n'), repeatedMessages }
   }
 
   getSummaryIdentity(identityProfiles = {}, userId = '') {
@@ -1563,7 +1618,7 @@ class BaikeService {
     return lines.join('\n') || '无已识别的机器人主人或赞助用户'
   }
 
-  buildEnhancedUserStatsText(formattedMessages = [], sortedMembers = [], identityProfiles = {}) {
+  buildEnhancedUserStatsText(formattedMessages = [], sortedMembers = [], identityProfiles = {}, repeatedMessages = new Set()) {
     const entries = this.buildMessageUserEntries(formattedMessages)
     const byName = new Map(entries.map(item => [item.nickname, item]))
     const ordered = []
@@ -1589,6 +1644,7 @@ class BaikeService {
         return hour >= 0 && hour < 6
       }).length
       const samples = messages
+        .filter(item => !repeatedMessages.has(item))
         .map(item => String(item.text || '').trim())
         .filter(Boolean)
         .slice(-2)
@@ -1769,11 +1825,12 @@ class BaikeService {
       botProfile = {},
       memberProfilesText = '',
       identityProfiles = {},
+      repeatCompression = this.getRepeatCompressionConfig(),
       isMemberMode = false,
       maxPortraits = 4
     } = context
     const config = this.getStructuredSummaryConfig()
-    const messageTexts = this.getCompactGroupMessageTexts(formattedMessages, { botProfile })
+    const { messageTexts, repeatedMessages } = this.buildGroupMessageInput(formattedMessages, botProfile, repeatCompression)
     const commonValues = {
       statsText,
       extraContext: extraContext || '无',
@@ -1783,7 +1840,7 @@ class BaikeService {
       maxTopics: isMemberMode ? Math.min(config.maxTopics, 3) : config.maxTopics,
       maxHighlights: config.maxHighlights,
       maxPortraits,
-      userStatsText: this.buildEnhancedUserStatsText(formattedMessages, sortedMembers, identityProfiles),
+      userStatsText: this.buildEnhancedUserStatsText(formattedMessages, sortedMembers, identityProfiles, repeatedMessages),
       identityContext: this.buildSummaryIdentityContext(formattedMessages, identityProfiles)
     }
     const promptKeys = isMemberMode
@@ -3233,8 +3290,10 @@ class BaikeService {
       : groupHistoryHours
     const timeRangeHours = actualMembers.length > 0 ? memberHistoryHours : groupHistoryHours
     const cacheType = actualMembers.length > 0 ? 'member' : 'group'
+    const repeatCompression = this.getRepeatCompressionConfig(chatConfig.repeatCompression)
+    const repeatKey = repeatCompression.enabled ? `:repeat:${repeatCompression.windowSeconds}:${repeatCompression.minCount}` : ''
     const cacheId = `${e.group_id}:${actualMembers.sort().join('_') || 'all'}:count:${messageCount}:hours:${timeRangeHours || 'all'}:filterBot:${shouldFilterBotMessages ? 1 : 0}`
-    const cacheKey = this.getCacheKey(cacheType, cacheId)
+    const cacheKey = this.getCacheKey(cacheType, cacheId + repeatKey)
     const moduleName = actualMembers.length > 0 ? '群成员总结' : '群聊总结'
     const cached = this.tryGetCache(cacheKey, moduleName)
 
@@ -3457,6 +3516,7 @@ class BaikeService {
           botProfile,
           memberProfilesText,
           identityProfiles,
+          repeatCompression,
           isMemberMode,
           maxPortraits: chatConfig.userPortraitMaxCount ?? 4
         })

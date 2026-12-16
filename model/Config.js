@@ -962,6 +962,11 @@ const DEFAULT_CONFIG = {
       batchDelayMs: 50
     },
     filterBotMessages: true,
+    repeatCompression: {
+      enabled: true,
+      windowSeconds: 120,
+      minCount: 3
+    },
     skipBotMemberSummary: true,
     userPortraitMaxCount: 4,
     identityEnhancement: {

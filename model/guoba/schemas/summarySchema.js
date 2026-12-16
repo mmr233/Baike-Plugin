@@ -397,6 +397,29 @@ const summarySchemaRaw = [
     defaultValue: true
   },
   {
+    field: 'chatSummary.repeatCompression.enabled',
+    label: '合并复读消息',
+    bottomHelpMessage: '群聊、群友和定时总结发送给模型前，将同一时段内相同的纯文字合并成首条原文和复读概览。保留原始发言统计和精选编号',
+    component: 'Switch',
+    defaultValue: true
+  },
+  {
+    field: 'chatSummary.repeatCompression.windowSeconds',
+    label: '复读时间窗口（秒）',
+    bottomHelpMessage: '从每轮首条消息起算，允许穿插其他发言，超出时间窗口后另算一轮',
+    component: 'InputNumber',
+    defaultValue: 120,
+    componentProps: { min: 1, max: 600, step: 1 }
+  },
+  {
+    field: 'chatSummary.repeatCompression.minCount',
+    label: '复读合并最低条数',
+    bottomHelpMessage: '计入首条，同一人重复发送和多人跟发都计数',
+    component: 'InputNumber',
+    defaultValue: 3,
+    componentProps: { min: 2, max: 20, step: 1 }
+  },
+  {
     field: 'chatSummary.skipBotMemberSummary',
     label: '群友总结跳过机器人',
     bottomHelpMessage: '开启后，群友总结 @ 到机器人本人时会直接跳过并提示；如果同时 @ 了其他群友，则只总结其他群友，避免分析机器人自产生的大量媒体消息',

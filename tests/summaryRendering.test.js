@@ -283,7 +283,7 @@ async function withMockedStructuredSummaryConfig(callback) {
   const originalGet = Config.get
   const promptMap = {
     'prompt.groupContentAnalysis': 'CONTENT\n{messageTexts}',
-    'prompt.groupPeopleAnalysis': 'PEOPLE\n{messageTexts}',
+    'prompt.groupPeopleAnalysis': 'PEOPLE\n{userStatsText}\n{messageTexts}',
     'prompt.groupTopics': 'TOPICS\n{messageTexts}',
     'prompt.groupTopicSummary': 'TOPIC_SUMMARY\n{messageTexts}',
     'prompt.groupHighlights': 'HIGHLIGHTS\n{messageTexts}',
@@ -471,6 +471,95 @@ test('highlight message index resolves the original message directly', () => {
 
   assert.equal(result.highlights[0].userId, '10002')
   assert.equal(result.highlights[0].sender, 'Bob')
+})
+
+function chatMessage(seconds, userId, text, extra = []) {
+  return {
+    time: 1784865300 + seconds,
+    sender: { user_id: userId, nickname: '同名' },
+    message: [{ type: 'text', data: { text } }, ...extra]
+  }
+}
+
+test('summary folds independent repeat windows, keeping intervening messages, senders and original indices', async () => {
+  const { formattedMessages, hourlyActivity } = await baikeService.messageService.formatMessagesForSummary([
+    chatMessage(0, 10001, '今晚开播'),
+    chatMessage(10, 10002, '几点？'),
+    chatMessage(30, 10002, '今晚开播'),
+    chatMessage(120, 10002, '今晚开播'),
+    chatMessage(121, 10001, '今晚开播'),
+    chatMessage(130, 10001, '今晚开播'),
+    chatMessage(140, 10001, '今晚开播'),
+    chatMessage(150, 10003, '八点见')
+  ])
+  const config = baikeService.getRepeatCompressionConfig({})
+  const before = structuredClone(formattedMessages)
+  const { messageTexts } = baikeService.buildGroupMessageInput(formattedMessages, {}, config)
+  const uncompressed = baikeService.buildGroupMessageInput(formattedMessages, {}, { enabled: false })
+
+  assert.equal(messageTexts.match(/今晚开播/g).length, 2)
+  assert.match(messageTexts, /2人3条含首条：首发、\[10002\] 同名×2/)
+  assert.match(messageTexts, /1人3条含首条/)
+  assert.match(messageTexts, /消息#2.*几点？/)
+  assert.match(messageTexts, /消息#5.*今晚开播/)
+  assert.match(messageTexts, /消息#8.*八点见/)
+  assert.ok(messageTexts.length < uncompressed.messageTexts.length)
+  assert.equal(uncompressed.messageTexts.split('\n').length, 8)
+  assert.equal(uncompressed.repeatedMessages.size, 0)
+  assert.deepEqual(formattedMessages, before)
+  assert.equal(Object.values(hourlyActivity).reduce((sum, count) => sum + count, 0), 8)
+  assert.equal(baikeService.findBestHighlightMessage({ messageIndex: 8 }, formattedMessages).user_id, '10003')
+})
+
+test('member repeat compression follows member filtering and respects the time and count settings', async () => {
+  const messages = [0, 1, 2, 20].map((seconds, i) => chatMessage(seconds, i === 1 ? 10002 : 10001, '+1'))
+  const { formattedMessages } = await baikeService.messageService.formatMessagesForSummary(messages, ['10001'])
+  const render = (windowSeconds, minCount) => baikeService.buildGroupMessageInput(
+    formattedMessages, {}, { enabled: true, windowSeconds, minCount }
+  ).messageTexts
+  assert.equal(render(10, 3).match(/\+1/g).length, 3)
+  assert.equal(render(10, 2).match(/\+1/g).length, 2)
+  assert.equal(render(20, 3).match(/\+1/g).length, 1)
+  assert.doesNotMatch(render(20, 3), /10002/)
+})
+
+test('matching placeholders, replies, mentions and truncated prefixes never count as identical text', async () => {
+  const segments = [
+    { type: 'image', data: { url: 'https://example.com/test.jpg' } },
+    { type: 'face', data: { id: 1 } },
+    { type: 'reply', data: { id: 2 } },
+    { type: 'at', data: { qq: '10002' } },
+    { type: 'at', data: { qq: 'all' } }
+  ]
+  const messages = [1, 2, 3].flatMap(n => [
+    ...segments.map(segment => chatMessage(n, 10001, '赞', [segment])),
+    chatMessage(n, 10001, '赞'.repeat(800) + n),
+    { ...chatMessage(n, 10001, '缺少时间'), time: 0 }
+  ])
+  const { formattedMessages } = await baikeService.messageService.formatMessagesForSummary(messages)
+  const { messageTexts } = baikeService.buildGroupMessageInput(formattedMessages, {}, baikeService.getRepeatCompressionConfig({}))
+  assert.equal(messageTexts.split('\n').length, messages.length)
+  assert.doesNotMatch(messageTexts, /复读概览/)
+})
+
+test('both summary prompts and field repair receive one copy of the repeat with full activity stats', async t => {
+  const messages = [1, 2, 3, 4].map(n => chatMessage(n, 10001, n === 1 ? '先讨论时间' : '周五见'))
+  const { formattedMessages } = await baikeService.messageService.formatMessagesForSummary(messages)
+  const prompts = []
+  t.mock.method(baikeService.apiService, 'callSummaryTextAPI', async prompt => {
+    prompts.push(prompt)
+    if (prompt.startsWith('CONTENT')) return { text: '{"topics":[],"topicSummary":"周五见"}' }
+    if (prompt.startsWith('PEOPLE')) return { text: '{"userPortraits":[],"qualityReview":null}' }
+    return { text: '[]' }
+  })
+  await withMockedStructuredSummaryConfig(() => baikeService.runStructuredGroupSummary({ formattedMessages }))
+  assert.equal(prompts.length, 3)
+  for (const prompt of prompts) {
+    assert.equal(prompt.match(/周五见/g).length, 1)
+    assert.match(prompt, /复读概览/)
+  }
+  assert.match(prompts.find(prompt => prompt.startsWith('PEOPLE')), /发言4条.*近例：先讨论时间/)
+  assert.ok(prompts.some(prompt => prompt.startsWith('HIGHLIGHTS')))
 })
 
 test('structured group summary uses two requests when both domains are complete', async () => {
