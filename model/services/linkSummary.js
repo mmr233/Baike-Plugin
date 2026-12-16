@@ -1,4 +1,4 @@
-import { lookup } from 'node:dns'
+import dns from 'node:dns'
 import { isIP } from 'node:net'
 
 export const LINK_SITES = {
@@ -17,6 +17,35 @@ export const LINK_SUMMARY_REG = `^(?:${MANUAL_PREFIX})?[Hh][Tt][Tt][Pp][Ss]?://`
 const COMMAND = new RegExp(`^${MANUAL_PREFIX}(?=https?://)`, 'i')
 const MAX_BYTES = 3 * 1024 * 1024
 const READ_ERROR = '未能读取公开网页正文，请检查链接或直接引用正文使用「总结」。'
+const README_TYPE = 'application/vnd.github.html+json'
+
+function readError(code, message = READ_ERROR) {
+  return Object.assign(new Error(message), { code })
+}
+
+// Fetch errors can wrap DNS/TLS errors or an AggregateError from multiple addresses.
+// Never log the raw exception: it can contain the URL, query string or response data.
+function linkErrorCodes(error) {
+  const codes = new Set()
+  function collect(err, depth = 0) {
+    if (!err || depth > 5 || codes.size >= 6) return
+    if (typeof err.code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(err.code)) codes.add(err.code)
+    if (err.name === 'TimeoutError') codes.add('LINK_TIMEOUT')
+    collect(err.cause, depth + 1)
+    if (Array.isArray(err.errors)) {
+      for (const item of err.errors.slice(0, 6)) collect(item, depth + 1)
+    }
+  }
+  collect(error)
+  return [...codes].join(' / ') || error?.name || 'Error'
+}
+
+export function describeLinkError(error) {
+  const detail = error?.code === 'LINK_GITHUB_README_FAILED' && error instanceof AggregateError
+    ? `仓库首页：${linkErrorCodes(error.errors[0])}；README 接口：${linkErrorCodes(error.errors[1])}`
+    : linkErrorCodes(error)
+  return detail.includes('LINK_DNS_FAKE_IP') ? `${detail}（DNS 返回 198.18.0.0/15，请检查代理 Fake-IP 设置）` : detail
+}
 
 function siteOf(url) {
   return Object.keys(LINK_SITES).find(key => LINK_SITES[key].path.test(url.hostname + url.pathname))
@@ -26,7 +55,7 @@ export function checkPublicUrl(url) {
   const host = url.hostname.replace(/\.$/, '')
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port ||
     !host.includes('.') || isIP(host) || host.startsWith('[') || /(?:^|\.)(?:local|localhost|internal)$/.test(host)) {
-    throw new Error('只支持使用标准端口的公开 HTTP(S) 网页。')
+    throw readError('LINK_URL_BLOCKED', '只支持使用标准端口的公开 HTTP(S) 网页。')
   }
   url.hash = ''
   return url
@@ -60,62 +89,101 @@ export function matchLinkSummary(event, config) {
 }
 
 // Validate the addresses used by the socket itself, including after redirects.
-function publicLookup(ipaddr) {
+function publicLookup(ipaddr, fakeIpHost) {
+  const fakeRange = ipaddr.parse('198.18.0.0')
   return (hostname, options, callback) => {
-    lookup(hostname, { ...options, all: true }, (error, addresses) => {
+    dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
       if (error) return callback(error)
-      const allowed = addresses.filter(({ address }) => {
-        const ip = ipaddr.process(address)
-        return ip.range() === 'unicast' && (ip.kind() === 'ipv4' || ip.match(ipaddr.parse('2000::'), 3))
-      })
-      if (!allowed.length) return callback(new Error(READ_ERROR))
+      const allowed = []
+      const fake = []
+      for (const entry of addresses) {
+        const ip = ipaddr.process(entry.address)
+        if (ip.range() === 'unicast' && (ip.kind() === 'ipv4' || ip.match(ipaddr.parse('2000::'), 3))) {
+          allowed.push(entry)
+        } else if (entry.family === 4 && ip.match(fakeRange, 15)) {
+          fake.push(entry)
+        }
+      }
+      if (!allowed.length && hostname === fakeIpHost) allowed.push(...fake)
+      if (!allowed.length) return callback(readError(fake.length ? 'LINK_DNS_FAKE_IP' : 'LINK_DNS_NON_PUBLIC'))
       if (options.all) return callback(null, allowed)
       callback(null, allowed[0].address, allowed[0].family)
     })
   }
 }
 
-export async function readLink(url, maxChars, autoSites) {
-  const [{ Agent, fetch }, { default: ipaddr }] = await Promise.all([import('undici'), import('ipaddr.js')])
-  const dispatcher = new Agent({ connect: { lookup: publicLookup(ipaddr), timeout: 10000 } })
-  const signal = AbortSignal.timeout(18000)
+async function fetchPage(url, signal, githubFakeIp, readme = false) {
+  const [{ default: undici }, { default: ipaddr }] = await Promise.all([import('undici'), import('ipaddr.js')])
+  const trusted = readme ? url.hostname === 'api.github.com' : siteOf(url) === 'github'
+  const fakeIpHost = githubFakeIp && trusted && url.protocol === 'https:' ? url.hostname : null
+  const dispatcher = new undici.Agent({
+    connect: { lookup: publicLookup(ipaddr, fakeIpHost), timeout: 10000, rejectUnauthorized: true }
+  })
   try {
-    for (let redirects = 0; redirects <= 4; redirects += 1) {
-      checkPublicUrl(url)
-      if (autoSites && !autoSites.includes(siteOf(url))) throw new Error(READ_ERROR)
-      const response = await fetch(url, {
-        redirect: 'manual', dispatcher, signal,
-        headers: {
-          'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-          accept: 'text/html,application/xhtml+xml,text/plain',
-          'accept-language': 'zh-CN,zh;q=0.9,en;q=0.7'
-        }
-      })
-      const location = response.headers.get('location')
-      if ([301, 302, 303, 307, 308].includes(response.status) && location) {
-        await response.body?.cancel()
-        url = new URL(location, url)
-        continue
+    const response = await undici.fetch(url, {
+      redirect: 'manual', dispatcher, signal,
+      headers: {
+        'user-agent': readme ? 'Baike-Plugin' : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+        accept: readme ? README_TYPE : 'text/html,application/xhtml+xml,text/plain',
+        'accept-language': 'zh-CN,zh;q=0.9,en;q=0.7'
       }
-      const type = response.headers.get('content-type') || ''
-      if (!response.ok || !/^(text\/(?:html|plain)|application\/xhtml\+xml)\b/i.test(type) ||
-        Number(response.headers.get('content-length')) > MAX_BYTES) throw new Error(READ_ERROR)
-      const chunks = []
-      let size = 0
-      for await (const chunk of response.body) {
-        size += chunk.length
-        if (size > MAX_BYTES) throw new Error(READ_ERROR)
-        chunks.push(chunk)
-      }
-      const bytes = Buffer.concat(chunks)
-      const charset = /charset\s*=\s*["']?([\w-]+)/i.exec(type + ' ' + bytes.toString('latin1', 0, 1024))?.[1]
-      const html = new TextDecoder(charset || 'utf-8').decode(bytes)
-      return await extractArticle(html, url, maxChars, /^text\/plain/i.test(type))
+    })
+    const location = response.headers.get('location')
+    if (!readme && [301, 302, 303, 307, 308].includes(response.status) && location) {
+      await response.body?.cancel()
+      return { location }
     }
-    throw new Error(READ_ERROR)
+    if (!response.ok) throw readError(`LINK_HTTP_${response.status}`)
+    const type = response.headers.get('content-type') || ''
+    const mime = type.split(';', 1)[0].trim().toLowerCase()
+    if (!(readme ? [README_TYPE, 'text/html'] : ['text/html', 'text/plain', 'application/xhtml+xml']).includes(mime)) {
+      throw readError('LINK_UNSUPPORTED_TYPE')
+    }
+    if (Number(response.headers.get('content-length')) > MAX_BYTES) throw readError('LINK_TOO_LARGE')
+    const chunks = []
+    let size = 0
+    for await (const chunk of response.body || []) {
+      size += chunk.length
+      if (size > MAX_BYTES) throw readError('LINK_TOO_LARGE')
+      chunks.push(chunk)
+    }
+    const bytes = Buffer.concat(chunks)
+    const charset = /charset\s*=\s*["']?([\w-]+)/i.exec(type + ' ' + bytes.toString('latin1', 0, 1024))?.[1]
+    return { html: new TextDecoder(charset || 'utf-8').decode(bytes), plain: mime === 'text/plain' }
   } finally {
     await dispatcher.destroy()
   }
+}
+
+export async function readLink(url, maxChars, autoSites, githubFakeIp = false) {
+  const signal = AbortSignal.timeout(18000)
+  const github = siteOf(url) === 'github'
+  const allowFakeIp = githubFakeIp === true && url.protocol === 'https:' && github
+  // Never substitute a repository README for a file, issue, PR or other page.
+  const repo = github && /^\/([\w-]+\/[\w.-]+)\/?$/.exec(url.pathname)?.[1]
+  for (let redirects = 0; redirects <= 4; redirects += 1) {
+    checkPublicUrl(url)
+    if (autoSites && !autoSites.includes(siteOf(url))) throw readError('LINK_SITE_BLOCKED')
+    try {
+      const page = await fetchPage(url, signal, allowFakeIp)
+      if (page.location) {
+        url = new URL(page.location, url)
+        continue
+      }
+      return await extractArticle(page.html, url, maxChars, page.plain)
+    } catch (error) {
+      if (!repo || redirects > 0 || signal.aborted) throw error
+      const api = new URL(`https://api.github.com/repos/${repo}/readme`)
+      try {
+        const { html } = await fetchPage(api, signal, allowFakeIp, true)
+        const article = await extractArticle(html, url, maxChars)
+        return { ...article, title: `GitHub - ${repo}`, scope: 'README' }
+      } catch (fallbackError) {
+        throw Object.assign(new AggregateError([error, fallbackError], READ_ERROR), { code: 'LINK_GITHUB_README_FAILED' })
+      }
+    }
+  }
+  throw readError('LINK_REDIRECT_LIMIT')
 }
 
 const clean = value => String(value || '').replace(/\s+/g, ' ').trim()
@@ -140,9 +208,10 @@ export async function extractArticle(html, url, maxChars, plain = false) {
     body = root.map((_, el) => $(el).text()).get().join('\n')
   }
   const text = body.split(/\n+/).map(clean).filter(Boolean).join('\n')
-  if (text.length < 80 || /环境异常|安全验证|访问受限|验证码验证|请完成验证|登录后查看全文|Just a moment|Attention Required|Sign in to GitHub|Access Denied|verify you are human|enable javascript/i.test(title + '\n' + text.slice(0, 250))) {
-    throw new Error(READ_ERROR)
+  if (/环境异常|安全验证|访问受限|验证码验证|请完成验证|登录后查看全文|Just a moment|Attention Required|Sign in to GitHub|Access Denied|verify you are human|enable javascript/i.test(title + '\n' + text.slice(0, 250))) {
+    throw readError('LINK_VERIFICATION')
   }
+  if (text.length < 80) throw readError('LINK_TEXT_TOO_SHORT')
   const limit = Math.max(1000, Math.min(50000, Math.floor(Number(maxChars) || 16000)))
   return {
     title: title.slice(0, 160), host: url.hostname, source: LINK_SITES[site]?.label || url.hostname,

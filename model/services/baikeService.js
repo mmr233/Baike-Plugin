@@ -11,7 +11,7 @@ import MediaService from './mediaService.js'
 import MessageService from './messageService.js'
 import SummaryBillingService from './summaryBillingService.js'
 import { getTokenUsage, withTokenUsage } from './tokenUsage.js'
-import { LINK_PROMPT, matchLinkSummary, readLink, parseLinkResult, linkResultText } from './linkSummary.js'
+import { LINK_PROMPT, matchLinkSummary, readLink, parseLinkResult, linkResultText, describeLinkError } from './linkSummary.js'
 import { renderLinkCard } from '../../utils/linkCard.js'
 import { resolveWebSearch } from './webSearch.js'
 import { beautifyText, extractKeyword, formatDetailValue, getVisibleName, parseSummaryContent, stripSummaryHighlightMarkers } from '../../utils/text.js'
@@ -2952,7 +2952,7 @@ class BaikeService {
     let article
     let failure = '未能读取公开网页正文，请检查链接或引用正文使用「总结」。'
     try {
-      article = await this.readLink(url, config.maxChars, manual ? undefined : config.sites)
+      article = await this.readLink(url, config.maxChars, manual ? undefined : config.sites, config.githubFakeIp)
       failure = '网页总结支付失败，请稍后重试。'
       payment = await this.linkBillingService.charge(e, { feature: manual ? 'manualLink' : 'autoLink' })
       if (payment.reason === 'missingContext') payment.reason = 'master'
@@ -2974,7 +2974,7 @@ class BaikeService {
       this.setCache(key, result)
       await this.linkBillingService.complete(payment, 'link_sent')
     } catch (error) {
-      logger.warn(`[${pluginName}] ${sent ? '网页总结结算失败' : failure} (${url.hostname})：${error.cause?.code || error.code || error.name}`)
+      logger.warn(`[${pluginName}] ${sent ? '网页总结结算失败' : failure} (${url.hostname})：${describeLinkError(error)}`)
       if (!manual && !article) return false
       if (sent) return true
       if (payment?.ok) {

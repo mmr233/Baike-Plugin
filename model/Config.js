@@ -886,6 +886,7 @@ const DEFAULT_CONFIG = {
   linkSummary: {
     enabled: true,
     autoEnabled: false,
+    githubFakeIp: false,
     groups: [],
     sites: ['weixin', 'zhihu', 'github', 'arxiv', 'sspai', 'v2ex', 'chinadaily', 'bilibili'],
     maxChars: 16000

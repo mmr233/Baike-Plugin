@@ -25,6 +25,10 @@ export const linkSummarySchema = enhanceSchemas([
     }
   },
   {
+    field: 'linkSummary.githubFakeIp', label: 'GitHub Fake-IP 兼容', component: 'Switch', defaultValue: false,
+    bottomHelpMessage: '仅在服务器使用可信 Fake-IP 代理且日志出现 LINK_DNS_FAKE_IP 时开启。只对 GitHub HTTPS 页面和内置 README 接口允许 198.18.0.0/15，仍校验证书'
+  },
+  {
     field: 'linkSummary.maxChars', label: '网页正文上限', component: 'InputNumber', defaultValue: 16000,
     bottomHelpMessage: '提取正文后最多发送给模型的字符数，截取时会在结果中注明',
     componentProps: { min: 1000, max: 50000, step: 1000 }

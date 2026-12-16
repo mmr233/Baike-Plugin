@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import dns from 'node:dns'
 import fs from 'node:fs'
+import { isIP } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { extractArticle, LINK_SUMMARY_REG, matchLinkSummary, parseLinkResult, readLink } from '../model/services/linkSummary.js'
+import undici from 'undici'
+import { describeLinkError, extractArticle, LINK_SUMMARY_REG, matchLinkSummary, parseLinkResult, readLink } from '../model/services/linkSummary.js'
 import { renderLinkCard } from '../utils/linkCard.js'
 import SummaryBillingService from '../model/services/summaryBillingService.js'
 
@@ -59,6 +62,71 @@ test('rejects credentials, local hosts, literal IPs and nonstandard ports before
     await assert.rejects(readLink(new URL(invalid), 1000), /标准端口/)
   }
   await assert.rejects(readLink(new URL('https://example.org/article'), 1000, ['github']), /未能读取/)
+})
+
+const githubBody = `<article class="markdown-body">${'项目说明'.repeat(30)}</article>`
+
+test('GitHub proxy mode is opt-in, prefers public DNS and checks the actual host on each redirect', async t => {
+  let addresses = ['198.18.1.36']
+  t.mock.method(dns, 'lookup', (_host, options, callback) => {
+    assert.equal(options.all, true)
+    callback(null, addresses.map(address => ({ address, family: isIP(address) })))
+  })
+  const agent = t.mock.method(undici, 'Agent')
+  let selected
+  let redirect
+  t.mock.method(undici, 'fetch', async (target, options) => {
+    assert.equal(options.redirect, 'manual')
+    const { connect } = agent.mock.calls.at(-1).arguments[0]
+    assert.equal(connect.rejectUnauthorized, true)
+    selected = await new Promise((resolve, reject) => {
+      connect.lookup(target.hostname, { all: true }, (err, result) => err ? reject(err) : resolve(result))
+    })
+    if (redirect && target.hostname === 'github.com') return Response.redirect(redirect)
+    return new Response(githubBody, { headers: { 'content-type': 'text/html' } })
+  })
+  const issue = `${url}/issues/1`
+  const read = (href, enabled) => readLink(new URL(href), 1000, undefined, enabled)
+  await assert.rejects(read(issue), { code: 'LINK_DNS_FAKE_IP' })
+  for (const href of [issue.replace('https:', 'http:'), 'https://github.com.example.org/a/b', 'https://api.github.com/repos/a/b/readme']) {
+    await assert.rejects(read(href, true), { code: 'LINK_DNS_FAKE_IP' })
+  }
+  assert.equal((await read(issue, true)).text.length, 120)
+  addresses = ['127.0.0.1', '10.0.0.1', '169.254.169.254', '192.0.2.1', '::1', '::ffff:192.168.0.1', 'fc00::1']
+  await assert.rejects(read(issue, true), { code: 'LINK_DNS_NON_PUBLIC' })
+  addresses.push('198.19.1.2', '8.8.8.8')
+  await read(issue, true)
+  assert.deepEqual(selected, [{ address: '8.8.8.8', family: 4 }])
+  addresses = ['198.19.1.2']
+  redirect = 'https://example.org/elsewhere'
+  await assert.rejects(read(issue, true), { code: 'LINK_DNS_FAKE_IP' })
+  await assert.rejects(readLink(new URL(issue), 1000, ['github'], true), { code: 'LINK_SITE_BLOCKED' })
+  redirect = 'https://127.0.0.1/'
+  await assert.rejects(read(issue, true), { code: 'LINK_URL_BLOCKED' })
+})
+
+test('only a GitHub repository root falls back to the official README within the same timeout', async t => {
+  const fetch = t.mock.method(undici, 'fetch', async () => new Response('', { status: 503 }))
+  for (const path of ['/issues/1', '/pull/2', '/blob/main/app.js']) {
+    await assert.rejects(readLink(new URL(url + path), 1000, ['github']), { code: 'LINK_HTTP_503' })
+  }
+  assert.equal(fetch.mock.callCount(), 3)
+  fetch.mock.mockImplementationOnce(async () => new Response('<html></html>', { headers: { 'content-type': 'text/html' } }))
+  fetch.mock.mockImplementation(async () => new Response(githubBody, { headers: { 'content-type': 'application/vnd.github.html+json; charset=utf-8' } }))
+  const result = await readLink(new URL(`${url}/?private=secret`), 1000, ['github'])
+  assert.equal(result.host, 'github.com')
+  assert.equal(result.scope, 'README')
+  assert.equal(result.text.length, 120)
+  const [page, api] = fetch.mock.calls.slice(-2)
+  assert.equal(api.arguments[0].href, 'https://api.github.com/repos/example/project/readme')
+  assert.equal(api.arguments[1].signal, page.arguments[1].signal)
+  assert.equal(api.arguments[1].headers.accept, 'application/vnd.github.html+json')
+  assert.equal(api.arguments[1].redirect, 'manual')
+  fetch.mock.mockImplementationOnce(async () => new Response('', { status: 502 }))
+  fetch.mock.mockImplementation(async () => Response.redirect('https://example.org/elsewhere'))
+  await assert.rejects(readLink(new URL(url), 1000, ['github']), error =>
+    describeLinkError(error) === '仓库首页：LINK_HTTP_502；README 接口：LINK_HTTP_302')
+  assert.equal(fetch.mock.callCount(), 7)
 })
 
 test('site content is isolated, cleaned and bounded, including abstract-only and verification pages', async () => {
@@ -132,6 +200,21 @@ test('automatic GitHub shares pass through until Baike handles them; explicit re
   assert.equal(reply.mock.callCount(), 1)
   assert.equal(charge.mock.callCount(), 0)
   assert.equal(baike.linkSummaryInflight.size, 0)
+})
+
+test('failed page and README reads log nested causes without URL secrets, model calls or billing', async t => {
+  const { run, read, charge, api, reply } = setup(t)
+  const warn = t.mock.method(logger, 'warn')
+  read.mock.mockImplementation(readLink)
+  const failure = Object.assign(new Error('private=secret'), { code: 'LINK_DNS_FAKE_IP' })
+  const fetch = t.mock.method(undici, 'fetch', async () => new Response('', { status: 403 }))
+  fetch.mock.mockImplementationOnce(async () => { throw new TypeError('fetch failed', { cause: new AggregateError([failure]) }) })
+  assert.equal(await run({ msg: `${url}?private=secret` }), false)
+  const log = warn.mock.calls[0].arguments[0]
+  assert.match(log, /LINK_DNS_FAKE_IP.*LINK_HTTP_403.*Fake-IP/)
+  assert.doesNotMatch(log, /private|secret/)
+  assert.equal(read.mock.calls[0].arguments[3], false)
+  for (const fn of [api, charge, reply]) assert.equal(fn.mock.callCount(), 0)
 })
 
 test('unreadable links, own messages and rejected payments do not invoke the model', async t => {
@@ -248,9 +331,10 @@ test('Iris registration, free quota refund, duplicate payment and usage limit sh
 test('Guoba saves and reloads the selected groups, sites and separate item price', async () => {
   const { configInfo } = supportGuoba()
   assert.ok(configInfo.schemas.some(field => field.field === 'linkSummary.autoEnabled'))
+  assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.githubFakeIp').defaultValue, false)
   const saved = await configInfo.setConfigData({
     'linkSummary.groups': ['12345', '12345'], 'linkSummary.sites': ['github'],
-    'linkSummary.autoEnabled': true, 'linkSummaryBilling.defaultCostFavor': 5
+    'linkSummary.autoEnabled': true, 'linkSummary.githubFakeIp': true, 'linkSummaryBilling.defaultCostFavor': 5
   }, { Result: { ok: () => true, error: msg => assert.fail(msg) } })
   assert.equal(saved, true)
   const config = await configInfo.getConfigData()
@@ -258,6 +342,7 @@ test('Guoba saves and reloads the selected groups, sites and separate item price
   assert.deepEqual(Config.get('linkSummary.groups'), [12345])
   assert.deepEqual(config.linkSummary.sites, ['github'])
   assert.equal(config.linkSummary.autoEnabled, true)
+  assert.equal(config.linkSummary.githubFakeIp, true)
   assert.equal(config.linkSummaryBilling.defaultCostFavor, 5)
   assert.equal(config.linkSummaryBilling.itemId, 'baike:link_summary_service')
 })

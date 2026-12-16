@@ -173,6 +173,7 @@
   "linkSummary": {
     "enabled": true,
     "autoEnabled": false,
+    "githubFakeIp": false,
     "groups": [],
     "sites": [
       "weixin",
