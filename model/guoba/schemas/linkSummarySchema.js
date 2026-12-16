@@ -5,7 +5,7 @@ export const linkSummarySchema = enhanceSchemas([
   { component: 'SOFT_GROUP_BEGIN', label: '网页总结' },
   {
     field: 'linkSummary.enabled', label: '启用网页总结', component: 'Switch', defaultValue: true,
-    bottomHelpMessage: '手动发送「#总结一下 https://…」总结公开网页。使用总结模型，优先发图，失败时发文字'
+    bottomHelpMessage: '手动发送「总结 https://…」总结公开网页，空格可省略。使用总结模型，优先发图，失败时发文字'
   },
   {
     field: 'linkSummary.autoEnabled', label: '自动总结分享链接', component: 'Switch', defaultValue: false,

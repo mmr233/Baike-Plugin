@@ -12,6 +12,7 @@ import MessageService from './messageService.js'
 import SummaryBillingService from './summaryBillingService.js'
 import { LINK_PROMPT, matchLinkSummary, readLink, parseLinkResult, linkResultText } from './linkSummary.js'
 import { renderLinkCard } from '../../utils/linkCard.js'
+import { resolveWebSearch } from './webSearch.js'
 import { beautifyText, extractKeyword, formatDetailValue, getVisibleName, parseSummaryContent, stripSummaryHighlightMarkers } from '../../utils/text.js'
 import { generateGroupSummaryHTML, generateHutaoHTML, generateSearchHTML } from '../../utils/html.js'
 
@@ -178,11 +179,11 @@ class BaikeService {
       serviceKey: 'link_summary',
       defaultItemId: 'baike:link_summary_service',
       defaultItemName: '网页总结服务',
-      defaultItemAliases: ['网页总结', '链接总结', '总结一下'],
+      defaultItemAliases: ['网页总结', '链接总结', '网页速读'],
       type: 'baike:link_summary_service',
       typeLabel: '网页总结服务',
       typeSubtitle: '提取网页正文，生成速读卡片',
-      typeIntro: '使用「#总结一下 链接」，或在开启自动总结的群里分享支持的链接。',
+      typeIntro: '使用「总结 链接」，或在开启自动总结的群里分享支持的链接。',
       desc: '按商城规则使用免费额度、背包次数或好感度。缓存命中免费，失败退款。',
       usageDataFile: 'link_summary_billing_usage.json',
       limitExceededCode: 'link_summary_usage_limit_exceeded',
@@ -642,7 +643,7 @@ class BaikeService {
 
   getBillingUserLabel(e = {}, chargeResult = null) {
     const userId = String(chargeResult?.userId || e?.user_id || '').trim()
-    const name = String(e?.sender?.card || e?.sender?.nickname || chargeResult?.userName || '').trim()
+    const name = getVisibleName(e?.sender?.card, e?.sender?.nickname, chargeResult?.userName).replace(/[\r\n]+/g, ' ')
 
     if (name && userId && name !== userId) {
       return `${name}(${userId})`
@@ -2956,11 +2957,22 @@ class BaikeService {
 
     const message = Array.isArray(e.message) ? e.message : []
     const hasReplyContext = Boolean(message.find(item => item.type === 'reply')?.id || e.reply_id)
-    const initialCacheKey = this.getCacheKey('search', keyword)
+    let webSearch
+    try {
+      webSearch = resolveWebSearch(Config.get('webSearch', {}))
+    } catch (error) {
+      await e.reply(error.message)
+      return true
+    }
+    const initialCacheKey = this.getCacheKey(webSearch?.cacheType || 'search', keyword)
     const initialCached = isExplicitSearch ? this.tryGetCache(initialCacheKey, '搜索') : null
     const initialCacheReady = Boolean(!hasReplyContext && initialCached?.rawContent && initialCached?.data)
     let chargeResult = null
     if (!initialCacheReady) {
+      if (webSearch && !this.apiService.isModelConfigured('summary')) {
+        await e.reply('搜索 API 需要总结模型整理结果，请先配置总结模型。')
+        return true
+      }
       chargeResult = await this.chargeSearchUsage(e, {
         feature: isExplicitSearch ? 'explicitSearch' : 'convenientSearch'
       })
@@ -2972,6 +2984,7 @@ class BaikeService {
     let searchQuery = keyword
     let displayKeyword = keyword
     let searchContext = null
+    let intentUsage = null
 
     try {
       const historyCount = isExplicitSearch ? 0 : Config.get('searchContext.historyMessageCount', 5)
@@ -2987,7 +3000,8 @@ class BaikeService {
       const shouldResolveIntent = context.hasContext
 
       if (shouldResolveIntent) {
-        const resolved = await this.apiService.resolveSearchQuery(rawQuestion || keyword, context)
+        const resolved = await this.apiService.resolveSearchQuery(rawQuestion || keyword, context, webSearch)
+        intentUsage = resolved.usage
         searchQuery = resolved.query || searchQuery
         displayKeyword = resolved.displayKeyword || displayKeyword
       }
@@ -2996,6 +3010,8 @@ class BaikeService {
     }
 
     return this.doSearch(e, searchQuery, {
+      webSearch,
+      intentUsage,
       displayKeyword,
       rawQuestion: rawQuestion || keyword,
       searchContext,
@@ -3770,7 +3786,9 @@ class BaikeService {
     const rawQuestion = options.rawQuestion || displayKeyword
     const searchContext = options.searchContext?.hasContext ? options.searchContext : null
     const userInfo = this.messageService.getUserInfo(e)
-    const cacheKey = this.getCacheKey('search', searchQuery)
+    const { webSearch } = options
+    const usages = [options.intentUsage]
+    const cacheKey = this.getCacheKey(webSearch?.cacheType || 'search', searchQuery)
     const cached = options.initialCacheKey === cacheKey
       ? (options.initialCached || this.tryGetCache(cacheKey, '搜索'))
       : this.tryGetCache(cacheKey, '搜索')
@@ -3794,28 +3812,30 @@ class BaikeService {
     }
     let data = searchContext ? null : cached?.data || null
     let citations = cached?.citations || []
+    let sourceTitles = cached?.sourceTitles || []
     let rawContent = cached?.rawContent || ''
     const screenshotPaths = []
 
     if (!rawContent) {
       try {
-        const searchResult = await this.apiService.searchKeyword(searchQuery)
-        if (!searchResult.content) {
-          await e.reply(`未找到“${displayKeyword}”的相关信息`)
-          await this.refundSearchUsage(chargeResult, 'empty_search_result')
-          return true
-        }
-
+        const searchResult = await this.apiService.searchKeyword(searchQuery, webSearch)
+        usages.push(searchResult.usage)
         citations = searchResult.citations || []
+        sourceTitles = searchResult.sourceTitles || []
         rawContent = searchResult.content
       } catch (error) {
+        await this.refundSearchUsage(chargeResult, 'search_request_failed')
         if (error.name === 'AbortError') {
           await e.reply('查询超时，请稍后重试')
         } else {
           logger.error(`[${pluginName}] 搜索失败`, error)
           await e.reply('查询失败，请稍后重试')
         }
-        await this.refundSearchUsage(chargeResult, 'search_request_failed')
+        return true
+      }
+      if (!rawContent) {
+        await this.refundSearchUsage(chargeResult, 'empty_search_result')
+        await e.reply(`未找到“${displayKeyword}”的相关信息`)
         return true
       }
     }
@@ -3824,57 +3844,59 @@ class BaikeService {
       try {
         data = await this.apiService.organizeSearchResult(displayKeyword, rawContent, {
           question: rawQuestion,
-          context: searchContext
+          context: searchContext,
+          onUsage: usage => usages.push(usage)
         })
 
-        if (!data?.详细信息 && !data?.总结) {
+        if (!data?.详细信息 && !data?.总结 && !data?.内容) {
           data = { 内容: rawContent }
         }
 
         this.setCache(cacheKey, {
           data: searchContext ? (cached?.data || null) : data,
           citations,
+          sourceTitles,
           rawContent
         })
       } catch (error) {
+        await this.refundSearchUsage(chargeResult, 'search_organize_failed')
         if (error.name === 'AbortError') {
           await e.reply('查询超时，请稍后重试')
         } else {
           logger.error(`[${pluginName}] 搜索结果整理失败`, error)
           await e.reply('查询失败，请稍后重试')
         }
-        await this.refundSearchUsage(chargeResult, 'search_organize_failed')
         return true
       }
     }
 
     try {
       const forwardMsg = []
-      const contentText = this.buildSearchContent(data, rawContent)
+      const contentText = this.buildSearchContent(data, rawContent).replace(/\[CQ:/gi, '［CQ:')
       const sourceDisplay = this.getSearchSourceDisplay(citations)
       const visibleCitations = sourceDisplay.citations
+      const sourceText = this.buildSearchSourceText(displayKeyword, visibleCitations, sourceDisplay.hiddenCount)
+      const billingText = this.buildSearchBillingText(chargeResult, e)
 
       if (contentText) {
-        const billingText = this.buildSearchBillingText(chargeResult, e)
-        const displayContentText = this.appendBillingText(contentText, billingText)
+        const displayContentText = sourceText ? contentText : this.appendBillingText(contentText, billingText)
         forwardMsg.push({
           ...userInfo,
           message: [{ type: 'text', text: `═══ ${displayKeyword} ═══\n\n${displayContentText}` }]
         })
       }
 
-      const sourceText = this.buildSearchSourceText(displayKeyword, visibleCitations, sourceDisplay.hiddenCount)
       if (sourceText) {
         forwardMsg.push({
           ...userInfo,
           message: [{
             type: 'text',
-            text: sourceText
+            text: this.appendBillingText(sourceText, billingText)
           }]
         })
 
         const screenshotCount = Config.get('send.searchScreenshotCount', -1)
-        const shouldCaptureScreenshots = this.getSendMode('search') === 'forward' && screenshotCount !== 0
+        const shouldCaptureScreenshots = !webSearch && this.getSendMode('search') === 'forward' && screenshotCount !== 0
         if (shouldCaptureScreenshots) {
           const mode = Config.get('send.searchScreenshotMode', 'viewport')
           const timeoutMs = Config.get('send.searchScreenshotTimeoutMs', 10000)
@@ -3899,11 +3921,12 @@ class BaikeService {
         }
       }
 
-      const billingText = this.buildSearchBillingText(chargeResult, e)
-      const finalContentText = this.appendBillingText(contentText, billingText)
+      const finalContentText = this.appendBillingText([contentText, sourceText].filter(Boolean).join('\n\n'), billingText)
       const html = generateSearchHTML(displayKeyword, contentText, visibleCitations, this.getCardRenderOptions({
         billingText,
-        hiddenSourceCount: sourceDisplay.hiddenCount
+        sourceTitles,
+        footerMeta: { usage: this.mergeUsageInfo(...usages) },
+        hiddenSourceCount: sourceDisplay.disabled ? 0 : sourceDisplay.hiddenCount
       }))
       await this.sendResult(
         e,
@@ -3915,8 +3938,8 @@ class BaikeService {
       await this.completeSearchUsage(chargeResult, 'search_sent')
     } catch (error) {
       logger.error(`[${pluginName}] 搜索结果发送失败`, error)
-      await e.reply('结果处理失败，请稍后重试')
       await this.refundSearchUsage(chargeResult, 'search_send_failed')
+      await e.reply('结果处理失败，请稍后重试')
     } finally {
       this.mediaService.cleanupFiles(screenshotPaths)
     }

@@ -1,6 +1,7 @@
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config, Render, pluginName, pluginTitle } from '#model'
 import { style } from '../resources/help/imgs/config.js'
+import { SEARCH_PROVIDERS } from '../model/services/webSearch.js'
 
 function padIcon(icon) {
   return String(icon).padStart(2, '0')
@@ -111,6 +112,7 @@ export default class BaikeHelp extends plugin {
   createHelpList(e) {
     const config = Config.getAll()
     const longImageConfig = config.fileRequest.longImageAutoSplit || {}
+    const searchAPI = SEARCH_PROVIDERS[config.webSearch?.provider]
 
     const helpList = [
       {
@@ -123,7 +125,7 @@ export default class BaikeHelp extends plugin {
           ...(config.searchContext.enableConvenientCommand
             ? [{ icon: 2, title: '自然语言提问', desc: '匹配“是什么 / 是谁 / 是啥 / 谁”句式', command: '胡桃是谁' }]
             : []),
-          { icon: 3, title: '参考来源', desc: `显示上限：${config.send.searchSourceDisplayLimit} / 截图数量：${config.send.searchScreenshotCount}` }
+          { icon: 3, title: '参考来源', desc: `显示上限：${config.send.searchSourceDisplayLimit} / ${searchAPI ? '不截图' : `截图数量：${config.send.searchScreenshotCount}`}` }
         ]
       },
       {
@@ -131,7 +133,7 @@ export default class BaikeHelp extends plugin {
         desc: '可总结引用消息、合并转发、图片、视频、语音和群文件中的媒体内容。',
         list: [
           { icon: 11, title: '引用消息总结', desc: '引用任意消息后提取文本和媒体统一分析', command: '总结 + 引用消息' },
-          { icon: 15, title: '网页总结', desc: '提取公开网页正文，生成速读卡片', command: '#总结一下 https://…' },
+          { icon: 15, title: '网页总结', desc: '提取公开网页正文，生成速读卡片', command: '总结 https://…' },
           { icon: 12, title: '图片 / 视频总结', desc: '直接发送媒体后使用总结命令', command: '总结 + 图片/视频/语音' },
           { icon: 13, title: '语音转写总结', desc: `语音单次最多处理 ${config.fileRequest.audioMaxPerRequest} 条` },
           {
@@ -156,7 +158,7 @@ export default class BaikeHelp extends plugin {
         group: '配置',
         desc: '模型、缓存、发送模式和自动群总结都可以通过锅巴面板调整。',
         list: [
-          { icon: 31, title: '搜索模型', desc: `${config.api.search.model || '未配置'} / ${formatRequestMode(config.api.search.requestMode)}${formatFallbackCount(config.api.search.fallbackModels)}` },
+          { icon: 31, title: '搜索来源', desc: searchAPI ? `${searchAPI.label} / 最多 ${config.webSearch.maxResults} 条` : `${config.api.search.model || '未配置'} / ${formatRequestMode(config.api.search.requestMode)}${formatFallbackCount(config.api.search.fallbackModels)}` },
           { icon: 32, title: '图片模型', desc: `${config.api.image?.model || config.api.summary.model || '未配置'} / ${formatRequestMode(config.api.image?.requestMode)}${formatFallbackCount(config.api.image?.fallbackModels)}` },
           { icon: 33, title: '总结模型', desc: `${config.api.summary.model || '未配置'} / ${formatRequestMode(config.api.summary.requestMode)}${formatFallbackCount(config.api.summary.fallbackModels)}` },
           { icon: 34, title: '发送优先级', desc: `${config.send.primaryMode} / ${formatCardTheme(config.send)} -> 自动降级 ${config.send.autoFallback ? '已开启' : '已关闭'}` }

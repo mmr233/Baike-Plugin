@@ -476,7 +476,7 @@ const runtimeSchemaRaw = [
   {
     field: 'send.searchScreenshotCount',
     label: '搜索来源截图数量',
-    bottomHelpMessage: '-1 表示全部截图，0 表示关闭截图；仅当搜索结果首选合并转发发送时才会尝试截图',
+    bottomHelpMessage: '-1 表示全部截图，0 表示关闭截图；仅搜索模型模式且首选合并转发时尝试截图，独立搜索 API 不截图',
     component: 'InputNumber',
     defaultValue: -1,
     componentProps: {

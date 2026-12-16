@@ -1,4 +1,5 @@
 import Config from '../Config.js'
+import { resolveWebSearch, SEARCH_PROVIDERS } from '../services/webSearch.js'
 import { pluginName } from '../constant.js'
 import { setByPath, toPositiveNumberArray } from '../../utils/common.js'
 import {
@@ -286,6 +287,28 @@ export async function setConfigData(data, { Result }) {
       }
 
       setByPath(nextConfig, key, value)
+    }
+
+    if (Object.keys(data || {}).some(key => key === 'webSearch' || key.startsWith('webSearch.'))) {
+      const web = nextConfig.webSearch
+      const seen = new Set()
+      const providers = []
+      for (const row of web.providers || []) {
+        const provider = row?.provider
+        if (!Object.hasOwn(SEARCH_PROVIDERS, provider) || seen.has(provider)) {
+          return Result.error('搜索服务 ID 无效或重复，请刷新后重新配置')
+        }
+        seen.add(provider)
+        const apiKey = String(row.apiKey || '').trim()
+        const endpoint = String(row.endpoint || '').trim()
+        if (apiKey || endpoint) providers.push({ provider, apiKey, endpoint })
+      }
+      nextConfig.webSearch = {
+        provider: web.provider || 'model', providers,
+        maxResults: clampInteger(web.maxResults, 1, 10, 5),
+        timeoutMs: clampInteger(web.timeoutMs, 1000, 120000, 20000)
+      }
+      resolveWebSearch(nextConfig.webSearch)
     }
 
     nextConfig.scheduledSummary = {

@@ -1,5 +1,6 @@
 import { enhanceSchemas } from './schemaHelpers.js'
 import Config from '../../Config.js'
+import { SEARCH_PROVIDERS } from '../../services/webSearch.js'
 import { buildModelOptionsFromCache, getModelCacheEntriesForType } from '../modelOptions.js'
 
 const requestModeOptions = [
@@ -797,16 +798,67 @@ function buildApiSchemaRaw() {
   createApiPresetsSchema(),
   {
     component: 'Divider',
-    label: '搜索模型',
+    label: '搜索服务',
     componentProps: {
       orientation: 'left',
       plain: true
     }
   },
+  {
+    field: 'webSearch.provider',
+    label: '搜索来源',
+    component: 'Select',
+    defaultValue: 'model',
+    bottomHelpMessage: '使用独立搜索 API 时由总结模型理解问题、整理结果，不调用下方搜索模型，不对来源截图',
+    componentProps: {
+      options: [
+        { label: '搜索模型（原方式）', value: 'model' },
+        ...Object.entries(SEARCH_PROVIDERS).map(([value, service]) => ({ value, label: service.label }))
+      ]
+    }
+  },
+  {
+    field: 'webSearch.providers',
+    label: '搜索 API 配置',
+    component: 'GSubForm',
+    bottomHelpMessage: '按服务分别保存密钥，切换来源后仍保留。SearXNG 需填写开放 JSON 格式的 /search 地址',
+    componentProps: {
+      multiple: true,
+      titleField: 'name',
+      summaryFields: ['status'],
+      searchFields: ['name'],
+      sortable: false,
+      batchable: false,
+      showAdd: false,
+      showRemove: false,
+      schemas: [
+        { field: 'provider', label: '服务 ID', component: 'Input', show: false, ifShow: false, componentProps: { disabled: true } },
+        { field: 'name', label: '搜索服务', component: 'Input', componentProps: { disabled: true } },
+        { field: 'status', label: '上次保存', component: 'Input', componentProps: { disabled: true } },
+        {
+          field: 'apiKey', label: '搜索密钥', component: 'InputPassword',
+          bottomHelpMessage: '只使用当前服务的密钥，不继承主接口密钥。SearXNG 可留空'
+        },
+        {
+          field: 'endpoint', label: '自定义完整端点', component: 'Input',
+          bottomHelpMessage: '留空使用官方 HTTPS 接口。自建 SearXNG 可用 HTTP，如 http://localhost:8080/search。仅填写可信地址'
+        }
+      ]
+    }
+  },
+  {
+    field: 'webSearch.maxResults', label: '搜索 API 结果数', component: 'InputNumber', defaultValue: 5,
+    componentProps: { min: 1, max: 10, precision: 0 },
+    bottomHelpMessage: '提供给总结模型的结果条数上限，越多消耗的上下文越多'
+  },
+  {
+    field: 'webSearch.timeoutMs', label: '搜索 API 超时（毫秒）', component: 'InputNumber', defaultValue: 20000,
+    componentProps: { min: 1000, max: 120000, step: 1000, precision: 0 }
+  },
   createSingleConfigForm(
     '_apiSearchConfig',
     '搜索主模型配置',
-    '点击行内编辑按钮打开弹窗，统一编辑搜索模型、地址、密钥、请求方式、超时和重试',
+    '仅在搜索来源为「搜索模型」时使用，包括下级模型',
     createModelConfigSchemas({
       modelType: 'search',
       modelLabel: '搜索模型名',

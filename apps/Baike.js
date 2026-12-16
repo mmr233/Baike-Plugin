@@ -2,6 +2,7 @@ import plugin from '../../../lib/plugins/plugin.js'
 import baikeService from '../model/services/baikeService.js'
 import { pluginTitle } from '#model'
 import { createScheduledSummaryTask } from '../model/services/taskService.js'
+import { LINK_SUMMARY_REG } from '../model/services/linkSummary.js'
 
 const SUMMARY_COMMAND_REG = '^总结(?:\\s*(?:@\\S+|\\[CQ:(?:at|image|video|record|file),[^\\]]+\\]))*\\s*$'
 
@@ -22,7 +23,7 @@ export default class BaikeApp extends plugin {
           fnc: 'summarize'
         },
         {
-          reg: '^(?:#总结一下|[Hh][Tt][Tt][Pp][Ss]?://)',
+          reg: LINK_SUMMARY_REG,
           fnc: 'summarizeLink'
         },
         {

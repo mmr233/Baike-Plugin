@@ -1,4 +1,5 @@
 import Config from '../Config.js'
+import { SEARCH_PROVIDERS } from '../services/webSearch.js'
 import {
   buildModelOptionsFromCache,
   buildModelOptionsMapFromCache,
@@ -424,6 +425,17 @@ export async function getConfigData() {
 
   return {
     ...configForGuoba,
+    webSearch: {
+      ...config.webSearch,
+      providers: Object.entries(SEARCH_PROVIDERS).map(([provider, service]) => {
+        const row = config.webSearch?.providers?.find(item => item?.provider === provider)
+        const configured = provider === 'searxng' ? row?.endpoint : row?.apiKey
+        return {
+          provider, name: service.label, status: configured ? '已填写' : '未配置',
+          apiKey: row?.apiKey || '', endpoint: row?.endpoint || ''
+        }
+      })
+    },
     api: {
       ...api,
       modelOptionsCache: formatModelOptionsCacheSummary(api.modelOptionsCache)

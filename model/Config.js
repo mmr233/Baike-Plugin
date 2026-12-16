@@ -856,6 +856,12 @@ const DEFAULT_CONFIG = {
       countMaster: false
     }
   },
+  webSearch: {
+    provider: 'model',
+    maxResults: 5,
+    timeoutMs: 20000,
+    providers: []
+  },
   searchBilling: {
     enabled: true,
     itemId: 'baike:search_service',
@@ -888,7 +894,7 @@ const DEFAULT_CONFIG = {
     enabled: true,
     itemId: 'baike:link_summary_service',
     itemName: '网页总结服务',
-    itemAliases: ['网页总结', '链接总结', '总结一下'],
+    itemAliases: ['网页总结', '链接总结', '网页速读'],
     defaultCostFavor: 3,
     exemptMaster: true,
     limit: {

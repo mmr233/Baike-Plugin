@@ -9,6 +9,7 @@ import { pluginName } from '../constant.js'
 import { debugLog } from '../debug.js'
 import { beautifyText, extractKeyword } from '../../utils/text.js'
 import { sleep } from '../../utils/common.js'
+import { requestWebSearch } from './webSearch.js'
 
 const execFile = promisify(execFileCallback)
 const DEFAULT_CONNECT_TIMEOUT_MS = 30000
@@ -2970,8 +2971,12 @@ class ApiService {
     return this.callSummaryTextAPI(finalPrompt, systemPromptOverride)
   }
 
-  async searchKeyword(keyword) {
-    const { json } = await this.requestChatCompletion('search', [
+  async searchKeyword(keyword, webSearch = null) {
+    if (webSearch) {
+      const dispatcher = await this.getFetchDispatcher(webSearch.timeoutMs)
+      return requestWebSearch(keyword, webSearch, dispatcher)
+    }
+    const { json, usage } = await this.requestChatCompletion('search', [
       { role: 'user', content: keyword }
     ], {
       temperature: 0.7
@@ -2980,11 +2985,12 @@ class ApiService {
 
     return {
       content,
+      usage,
       citations: extractResponseCitations(json, content)
     }
   }
 
-  async resolveSearchQuery(question, context = {}) {
+  async resolveSearchQuery(question, context = {}, webSearch = null) {
     const currentQuestion = String(question || '').trim()
     if (!currentQuestion) {
       return {
@@ -3039,7 +3045,7 @@ class ApiService {
       historyTexts.length > 0 ? historyTexts.map((item, index) => `${index + 1}. ${item}`).join('\n') : '无'
     ].join('\n')
 
-    const { json } = await this.requestChatCompletion('search', [
+    const { json, usage } = await this.requestChatCompletion(webSearch ? 'summary' : 'search', [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
     ], {
@@ -3081,7 +3087,8 @@ class ApiService {
     return {
       query,
       displayKeyword,
-      usedContext
+      usedContext,
+      usage
     }
   }
 
@@ -3104,7 +3111,7 @@ class ApiService {
         ].join('\n')
       : `检索主题：${keyword}\n搜索结果资料（唯一事实依据）：\n${searchContent}`
 
-    const { json } = await this.requestChatCompletion('summary', [
+    const { json, usage } = await this.requestChatCompletion('summary', [
       { role: 'system', content: systemPrompt },
       {
         role: 'user',
@@ -3112,6 +3119,7 @@ class ApiService {
       }
     ])
 
+    options.onUsage?.(usage)
     const summaryContent = extractResponseText(json)
     const parsed = normalizeSearchResultObject(parseJsonContent(summaryContent, null), summaryContent)
 

@@ -138,6 +138,12 @@
       "countMaster": false
     }
   },
+  "webSearch": {
+    "provider": "model",
+    "maxResults": 5,
+    "timeoutMs": 20000,
+    "providers": []
+  },
   "searchBilling": {
     "enabled": true,
     "itemId": "baike:search_service",
@@ -187,7 +193,7 @@
     "itemAliases": [
       "网页总结",
       "链接总结",
-      "总结一下"
+      "网页速读"
     ],
     "defaultCostFavor": 3,
     "exemptMaster": true,

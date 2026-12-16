@@ -12,7 +12,9 @@ export const LINK_SITES = {
   bilibili: { label: '哔哩哔哩专栏', path: /^(?:www\.)?bilibili\.com\/read\/cv\d+\/?$/, selector: '.article-holder' }
 }
 
-const COMMAND = /^#总结一下(?=\s|https?:\/\/|$)\s*/i
+const MANUAL_PREFIX = '总结\\s*(?:[+＋]\\s*)?'
+export const LINK_SUMMARY_REG = `^(?:${MANUAL_PREFIX})?[Hh][Tt][Tt][Pp][Ss]?://`
+const COMMAND = new RegExp(`^${MANUAL_PREFIX}(?=https?://)`, 'i')
 const MAX_BYTES = 3 * 1024 * 1024
 const READ_ERROR = '未能读取公开网页正文，请检查链接或直接引用正文使用「总结」。'
 
@@ -20,7 +22,7 @@ function siteOf(url) {
   return Object.keys(LINK_SITES).find(key => LINK_SITES[key].path.test(url.hostname + url.pathname))
 }
 
-function checkUrl(url) {
+export function checkPublicUrl(url) {
   const host = url.hostname.replace(/\.$/, '')
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port ||
     !host.includes('.') || isIP(host) || host.startsWith('[') || /(?:^|\.)(?:local|localhost|internal)$/.test(host)) {
@@ -42,10 +44,10 @@ export function matchLinkSummary(event, config) {
   const value = text.replace(COMMAND, '')
   if (!manual && /[^\x21-\x7e]/.test(value)) return null
   if (!/^https?:\/\/[^\s<>"\\]+$/i.test(value) || value.length > 4096 || /https?:\/\//i.test(value.slice(8))) {
-    return manual ? { error: '请发送「#总结一下 https://…」，每次只支持一个网页链接。' } : null
+    return manual ? { error: '请发送「总结 https://…」，每次只支持一个网页链接。' } : null
   }
   try {
-    const url = checkUrl(new URL(value))
+    const url = checkPublicUrl(new URL(value))
     const site = siteOf(url)
     if (!manual && (!site || !config.sites?.includes(site) || (site === 'weixin' && url.pathname === '/s' && !url.search))) return null
     if (site === 'arxiv' && url.pathname.startsWith('/pdf/')) {
@@ -79,7 +81,7 @@ export async function readLink(url, maxChars, autoSites) {
   const signal = AbortSignal.timeout(18000)
   try {
     for (let redirects = 0; redirects <= 4; redirects += 1) {
-      checkUrl(url)
+      checkPublicUrl(url)
       if (autoSites && !autoSites.includes(siteOf(url))) throw new Error(READ_ERROR)
       const response = await fetch(url, {
         redirect: 'manual', dispatcher, signal,

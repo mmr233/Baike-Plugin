@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { extractArticle, matchLinkSummary, parseLinkResult, readLink } from '../model/services/linkSummary.js'
+import { extractArticle, LINK_SUMMARY_REG, matchLinkSummary, parseLinkResult, readLink } from '../model/services/linkSummary.js'
 import { renderLinkCard } from '../utils/linkCard.js'
 import SummaryBillingService from '../model/services/summaryBillingService.js'
 
@@ -37,11 +37,17 @@ test('manual command accepts public pages; automatic summaries require an isolat
     { group_id: 112 }, { user_id: null }, { source: {} }, { message: [{ type: 'at' }] },
     { msg: `${url} 真不错` }, { msg: `${url}总结一下` }, { msg: `${url} ${url}` },
     { msg: 'https://github.com.example.org/example/project' }, { msg: 'https://example.org/article' },
-    { msg: '总结' }, { msg: '#总结一下今天' }
+    { msg: '总结' }, { msg: '总结 @群友' }, { msg: `总结今天的 ${url}` }, { msg: `#总结一下 ${url}` }
   ]) assert.equal(matchLinkSummary({ ...event, ...changes }, auto), null)
   assert.equal(matchLinkSummary(event, { ...auto, sites: ['weixin'] }), null)
-  assert.equal(matchLinkSummary({ ...event, msg: '#总结一下https://example.org/文章' }, defaults.linkSummary).manual, true)
-  assert.ok(matchLinkSummary({ ...event, msg: '#总结一下' }, auto).error)
+  const route = new RegExp(LINK_SUMMARY_REG)
+  for (const msg of ['总结', '总结 @群友', `#总结一下 ${url}`, `总结今天 ${url}`]) assert.ok(!route.test(msg))
+  assert.ok(route.test(url))
+  for (const msg of ['总结https://example.org/文章', `总结 ${url}`, `总结+${url}`, `总结 ＋ ${url}`, '总结  HTTP://example.org/']) {
+    assert.ok(route.test(msg))
+    assert.equal(matchLinkSummary({ ...event, msg }, defaults.linkSummary).manual, true)
+  }
+  assert.ok(matchLinkSummary({ ...event, msg: `总结 ${url} ${url}` }, auto).error)
   const pdf = matchLinkSummary({ ...event, msg: 'https://arxiv.org/pdf/2401.12345.pdf#page=2' }, auto)
   assert.equal(pdf.url.href, 'https://arxiv.org/abs/2401.12345')
 })
@@ -49,7 +55,7 @@ test('manual command accepts public pages; automatic summaries require an isolat
 test('rejects credentials, local hosts, literal IPs and nonstandard ports before fetching', async () => {
   for (const invalid of ['http://127.0.0.1/', 'http://[::1]/', 'http://0x7f000001/', 'http://test.local/',
     'http://user:pw@example.org/', 'https://example.org:8000/', 'file:///tmp/file']) {
-    assert.ok(matchLinkSummary({ msg: `#总结一下 ${invalid}` }, auto).error)
+    assert.ok(!matchLinkSummary({ msg: `总结 ${invalid}` }, auto)?.url)
     await assert.rejects(readLink(new URL(invalid), 1000), /标准端口/)
   }
   await assert.rejects(readLink(new URL('https://example.org/article'), 1000, ['github']), /未能读取/)
@@ -82,13 +88,13 @@ test('card escapes model and sender content, reflects theme, payment and cache o
   const html = renderLinkCard(result, {
     theme: 'night', userId: '123', nickname: '<img>', payment: { charged: true, costFavor: 2, favor: 8 }
   })
-  assert.match(html, /body class="night"/)
+  assert.match(html, /body class="theme-night"/)
   assert.match(html, /&lt;script&gt;/)
   assert.doesNotMatch(html, /<script>|\[CQ:|<img>/)
   assert.match(html, /好感度 −2 · 剩余 8/)
-  assert.match(html, /1,234 Tokens/)
+  assert.match(html, /上下文 Token 1,234/)
   const cached = renderLinkCard(result, { payment: { reason: 'cacheHit' }, reason: '命中缓存' })
-  assert.doesNotMatch(cached, /1,234 Tokens|好感度 −2/)
+  assert.doesNotMatch(cached, /上下文 Token|好感度 −2/)
   assert.match(cached, /命中缓存/)
   assert.throws(() => parseLinkResult('{"unavailable":true}', article))
 })
@@ -123,7 +129,7 @@ test('unreadable links, own messages and rejected payments do not invoke the mod
   charge.mock.mockImplementationOnce(async () => ({ ok: false, message: '余额不足' }))
   await run()
   assert.equal(reply.mock.calls[0].arguments[0], '余额不足')
-  await run({ msg: `#总结一下 ${url}`, group_id: null })
+  await run({ msg: `总结 ${url}`, group_id: null })
   assert.match(reply.mock.calls[1].arguments[0], /在群聊中使用/)
   assert.equal(read.mock.callCount(), 2)
   assert.equal(api.mock.callCount(), 0)
@@ -131,7 +137,7 @@ test('unreadable links, own messages and rejected payments do not invoke the mod
 
 test('same-group requests coalesce and reuse only the result, with per-user quoted receipts', async t => {
   const { run, read, api, charge, complete, reply, data } = setup(t)
-  const again = { msg: `#总结一下 ${url}#readme`, user_id: 333, sender: { nickname: '第二位' } }
+  const again = { msg: `总结${url}#readme`, user_id: 333, sender: { nickname: '第二位' } }
   await Promise.all([run(), run(), run(again)])
   await run(again)
   assert.equal(read.mock.callCount(), 1)
