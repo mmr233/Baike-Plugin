@@ -118,6 +118,22 @@ function setup(t) {
   return { run, read, api, charge, refund, complete, render, cleanup, reply, data }
 }
 
+test('automatic GitHub shares pass through until Baike handles them; explicit requests keep their reply', async t => {
+  const { run, read, charge, reply } = setup(t)
+  assert.equal(await run({ group_id: 112 }), false)
+  assert.equal(await run({ msg: `${url} 看看这个` }), false)
+  baike.apiService.isModelConfigured.mock.mockImplementationOnce(() => false)
+  assert.equal(await run(), false)
+  assert.equal(read.mock.callCount(), 0)
+  read.mock.mockImplementation(async () => { throw new Error('unreadable') })
+  assert.equal(await run(), false)
+  assert.equal(reply.mock.callCount(), 0)
+  assert.equal(await run({ msg: `总结 ${url}` }), true)
+  assert.equal(reply.mock.callCount(), 1)
+  assert.equal(charge.mock.callCount(), 0)
+  assert.equal(baike.linkSummaryInflight.size, 0)
+})
+
 test('unreadable links, own messages and rejected payments do not invoke the model', async t => {
   const { run, read, charge, api, reply } = setup(t)
   assert.equal(await run({ self_id: 222 }), false)
@@ -127,7 +143,7 @@ test('unreadable links, own messages and rejected payments do not invoke the mod
   assert.equal(charge.mock.callCount(), 0)
   assert.equal(reply.mock.callCount(), 0)
   charge.mock.mockImplementationOnce(async () => ({ ok: false, message: '余额不足' }))
-  await run()
+  assert.equal(await run(), true)
   assert.equal(reply.mock.calls[0].arguments[0], '余额不足')
   await run({ msg: `总结 ${url}`, group_id: null })
   assert.match(reply.mock.calls[1].arguments[0], /在群聊中使用/)
@@ -172,7 +188,7 @@ test('explicit image failure falls back to quoted text without a second model ca
 test('a successful image or an ambiguous send timeout must not trigger a second reply', async t => {
   const { run, render, reply, complete } = setup(t)
   render.mock.mockImplementation(async () => imagePath)
-  await run()
+  assert.equal(await run(), true)
   reply.mock.mockImplementationOnce(async () => ({ status: 'failed', action: 'send_msg', retcode: 1200, wording: 'NTEvent Timeout' }))
   await run({ msg: `${url}/issues/123` })
   assert.equal(reply.mock.callCount(), 2)

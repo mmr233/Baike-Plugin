@@ -2940,7 +2940,8 @@ class BaikeService {
       return true
     }
     if (!this.apiService.isModelConfigured('summary')) {
-      if (manual) await e.reply('请先配置总结模型。', true)
+      if (!manual) return false
+      await e.reply('请先配置总结模型。', true)
       return true
     }
 
@@ -2948,9 +2949,10 @@ class BaikeService {
     this.linkSummaryInflight.set(key, entry)
     let payment
     let sent
+    let article
     let failure = '未能读取公开网页正文，请检查链接或引用正文使用「总结」。'
     try {
-      const article = await this.readLink(url, config.maxChars, manual ? undefined : config.sites)
+      article = await this.readLink(url, config.maxChars, manual ? undefined : config.sites)
       failure = '网页总结支付失败，请稍后重试。'
       payment = await this.linkBillingService.charge(e, { feature: manual ? 'manualLink' : 'autoLink' })
       if (payment.reason === 'missingContext') payment.reason = 'master'
@@ -2973,6 +2975,7 @@ class BaikeService {
       await this.linkBillingService.complete(payment, 'link_sent')
     } catch (error) {
       logger.warn(`[${pluginName}] ${sent ? '网页总结结算失败' : failure} (${url.hostname})：${error.cause?.code || error.code || error.name}`)
+      if (!manual && !article) return false
       if (sent) return true
       if (payment?.ok) {
         try {

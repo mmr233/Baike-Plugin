@@ -23,10 +23,6 @@ export default class BaikeApp extends plugin {
           fnc: 'summarize'
         },
         {
-          reg: LINK_SUMMARY_REG,
-          fnc: 'summarizeLink'
-        },
-        {
           reg: '^.+(是什么东西|是什么|是啥|什么东西|是谁|谁)[啊呀哦噢]?$',
           fnc: 'search'
         }
@@ -43,6 +39,19 @@ export default class BaikeApp extends plugin {
 
   async summarize(e) {
     return baikeService.summarize(e)
+  }
+}
+
+export class BaikeLinkSummary extends plugin {
+  constructor() {
+    super({
+      name: `${pluginTitle}:网页总结`,
+      dsc: '手动总结网页或自动总结群内分享的链接',
+      event: 'message',
+      // 仅网页总结先于椰奶的 GitHub 缩略图规则（500）执行。
+      priority: 499,
+      rule: [{ reg: LINK_SUMMARY_REG, fnc: 'summarizeLink' }]
+    })
   }
 
   async summarizeLink(e) {
