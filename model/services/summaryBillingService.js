@@ -442,13 +442,17 @@ class SummaryBillingService {
   }
 
   buildServiceTypeDefinition() {
-    return {
+    const definition = {
       type: this.options.type,
       label: this.options.typeLabel,
       unit: '次',
       subtitle: this.options.typeSubtitle,
       intro: this.options.typeIntro,
-      isEnabled: () => true,
+      isEnabled: () => true
+    }
+    if (this.options.useIrisPayment) return { ...definition, inventoryMode: 'iris' }
+    return {
+      ...definition,
       getOwnedText: async () => this.options.ownedText,
       grant: async ({ item }) => ({
         ok: false,
@@ -514,6 +518,7 @@ class SummaryBillingService {
           limitCount: 0,
           desc: this.options.desc,
           enabled: true,
+          ...(this.options.useIrisPayment ? { allowDirectCharge: true, unit: '次' } : {}),
           sellable: true,
           rewardable: false,
           pluginId: BILLING_PLUGIN_ID,
@@ -647,6 +652,34 @@ class SummaryBillingService {
         usageReservation,
         'item_disabled'
       )
+    }
+
+    if (this.options.useIrisPayment) {
+      // Iris resolves discounted prices and prepaid inventory atomically, even at zero favor.
+      if (!Shop.payItem || !Shop.refundTransaction) {
+        return this.attachUsageResult({ ok: false, message: '请更新 Iris 签到插件以支持网页总结支付。' }, usageReservation)
+      }
+      const idempotencyKey = `${BILLING_PLUGIN_ID}:${this.options.serviceKey}:${e.group_id}:${e.user_id}:${e.message_id || Date.now()}`
+      try {
+        const payment = await Shop.payItem({
+          pluginId: BILLING_PLUGIN_ID, source: pluginName, groupId: e.group_id, userId: e.user_id,
+          itemId: item.id, count: 1, consumeInventoryFirst: true, serviceId: item.id, serviceName: item.name,
+          respectBaseEnable: config.respectIrisBaseEnable, idempotencyKey,
+          meta: { messageId: e.message_id, feature: context.feature }
+        })
+        if (payment.code === 'idempotent_replay' || payment.code === 'already_refunded') {
+          return this.attachUsageResult({ ok: false, code: 'duplicate', message: '该条网页总结已处理。' }, usageReservation)
+        }
+        if (!payment.ok) return this.attachUsageResult(payment, usageReservation)
+        const charged = Boolean(payment.usedInventory || payment.costFavor > 0)
+        return {
+          ...payment, item: payment.item || item, userName, usageReservation,
+          charged, reason: charged ? '' : payment.usedFreeQuota ? 'freeQuota' : 'free'
+        }
+      } catch (error) {
+        await this.cancelUsageReservation(usageReservation, 'payment_error')
+        throw error
+      }
     }
 
     const costFavor = Math.max(0, Number(item.costFavor) || 0)
@@ -815,9 +848,13 @@ class SummaryBillingService {
   }
 
   async refund(chargeResult, reason = this.options.defaultFailureReason) {
-    await this.markFailedUsage(chargeResult, reason)
+    try {
+      await this.markFailedUsage(chargeResult, reason)
+    } catch (error) {
+      logger.warn(`[${pluginName}] ${this.options.featureName}失败次数记录更新失败：${error.message}`)
+    }
 
-    if (!chargeResult?.charged || chargeResult.refunded || this.getConfig().chargeFailed) {
+    if (!(chargeResult?.charged || chargeResult?.usedFreeQuota) || chargeResult.refunded || this.getConfig().chargeFailed) {
       return null
     }
 
@@ -829,8 +866,10 @@ class SummaryBillingService {
 
     const refundSource = `${pluginName}:${this.options.refundSourcePrefix}`
     const refundIdempotencyKey = `${BILLING_PLUGIN_ID}:${this.options.refundSourcePrefix}:${chargeResult.transactionId || chargeResult.localTransactionId || Date.now()}`
-    const result = typeof Shop.refundServiceCharge === 'function'
-      ? await Shop.refundServiceCharge({
+    if (this.options.useIrisPayment && !Shop.refundTransaction) return null
+    const refund = this.options.useIrisPayment ? Shop.refundTransaction : Shop.refundServiceCharge
+    const result = typeof refund === 'function'
+      ? await refund.call(Shop, {
         pluginId: BILLING_PLUGIN_ID,
         groupId: chargeResult.groupId,
         userId: chargeResult.userId,
@@ -865,7 +904,12 @@ class SummaryBillingService {
       })
     if (result.ok) {
       chargeResult.refunded = true
-      logger.info(`[${pluginName}] ${this.options.featureName}未完成，已退回 ${chargeResult.costFavor} 点好感度`)
+      const returned = [
+        chargeResult.usedFreeQuota && '免费额度',
+        chargeResult.usedInventory && '背包次数',
+        chargeResult.costFavor > 0 && `${chargeResult.costFavor} 点好感度`
+      ].filter(Boolean).join('、')
+      logger.info(`[${pluginName}] ${this.options.featureName}未完成，已退回 ${returned}`)
     } else {
       logger.warn(`[${pluginName}] ${this.options.featureName}失败后退款失败：${result.message || result.code || '未知错误'}`)
     }

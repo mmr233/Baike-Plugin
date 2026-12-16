@@ -246,7 +246,7 @@ export async function setConfigData(data, { Result }) {
         continue
       }
 
-      if (key === 'scheduledSummary.groups') {
+      if (key === 'scheduledSummary.groups' || key === 'linkSummary.groups') {
         setByPath(nextConfig, key, toPositiveNumberArray(value))
         continue
       }

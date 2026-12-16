@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import Config from '../Config.js'
 import resultCache from '../cache.js'
 import { debugLog } from '../debug.js'
@@ -9,6 +10,8 @@ import IdentityService from './identityService.js'
 import MediaService from './mediaService.js'
 import MessageService from './messageService.js'
 import SummaryBillingService from './summaryBillingService.js'
+import { LINK_PROMPT, matchLinkSummary, readLink, parseLinkResult, linkResultText } from './linkSummary.js'
+import { renderLinkCard } from '../../utils/linkCard.js'
 import { beautifyText, extractKeyword, formatDetailValue, getVisibleName, parseSummaryContent, stripSummaryHighlightMarkers } from '../../utils/text.js'
 import { generateGroupSummaryHTML, generateHutaoHTML, generateSearchHTML } from '../../utils/html.js'
 
@@ -165,6 +168,29 @@ class BaikeService {
       desc: 'Baike-Plugin 搜索功能自动扣费项；可在 Iris-Sign-Plugin 的商城配置中用同 ID 覆盖价格。'
     })
     this.groupSummaryInflight = new Map()
+    this.linkSummaryInflight = new Map()
+    this.readLink = readLink
+    this.linkBillingService = new SummaryBillingService({
+      useIrisPayment: true,
+      configKey: 'linkSummaryBilling',
+      featureName: '网页总结',
+      logScope: 'link.billing',
+      serviceKey: 'link_summary',
+      defaultItemId: 'baike:link_summary_service',
+      defaultItemName: '网页总结服务',
+      defaultItemAliases: ['网页总结', '链接总结', '总结一下'],
+      type: 'baike:link_summary_service',
+      typeLabel: '网页总结服务',
+      typeSubtitle: '提取网页正文，生成速读卡片',
+      typeIntro: '使用「#总结一下 链接」，或在开启自动总结的群里分享支持的链接。',
+      desc: '按商城规则使用免费额度、背包次数或好感度。缓存命中免费，失败退款。',
+      usageDataFile: 'link_summary_billing_usage.json',
+      limitExceededCode: 'link_summary_usage_limit_exceeded',
+      refundSourcePrefix: 'link-summary-refund',
+      unavailableItemMessage: '未找到网页总结商品，请联系主人检查 Iris 商城配置'
+    })
+    this.linkBillingService.ensureRegistered()
+      .catch(error => logger.warn(`[${pluginName}] 网页总结商品预注册失败：${error.message}`))
     this.summaryBillingService.ensureRegistered()
       .catch(error => logger.warn(`[${pluginName}] 总结计费商品预注册失败：${error.message}`))
     this.searchBillingService.ensureRegistered()
@@ -594,12 +620,14 @@ class BaikeService {
     return Boolean(e?.message_id)
   }
 
-  async replyResult(e, message, label = '结果', quote = false) {
+  async replyResult(e, message, label = '结果', quote = false, checkReceipt = false) {
     try {
-      if (quote) {
-        await e.reply(message, true)
-      } else {
-        await e.reply(message)
+      const receipt = quote ? await e.reply(message, true) : await e.reply(message)
+      const rejected = receipt === false || receipt?.status === 'failed' ||
+        (receipt?.status !== 'async' && Number(receipt?.retcode) > 0)
+      if (checkReceipt && rejected) {
+        if (!isAmbiguousSendTimeoutError(receipt)) throw new Error(`${label}发送失败`)
+        logger.warn(`[${pluginName}] ${label}发送回执超时，停止重复发送`)
       }
       return true
     } catch (error) {
@@ -683,6 +711,7 @@ class BaikeService {
       missingContext: '缺少群聊或用户上下文',
       disabled: '计费未启用',
       free: '商品价格为 0',
+      freeQuota: '使用商城免费额度',
       shop_unavailable: '商城不可用放行',
       platform_disabled: 'Iris 总开关关闭放行',
       item_disabled: '商品未开放放行'
@@ -698,8 +727,13 @@ class BaikeService {
     const itemName = chargeResult.item?.name || fallbackItemName
     const userLabel = this.getBillingUserLabel(e, chargeResult)
     const userLine = userLabel ? `使用者：${userLabel}。` : ''
+    const quotaLine = chargeResult.usedFreeQuota ? `本次使用免费额度 ${chargeResult.freeQuotaUsed || 1} 次。` : ''
+    if (chargeResult.usedInventory) {
+      const used = chargeResult.quantity - (chargeResult.freeQuantity || 0)
+      return [userLine, quotaLine, `本次${itemName}使用背包 ${used || 1} 次，未扣好感度。`].filter(Boolean).join('\n')
+    }
     if (chargeResult.charged) {
-      const parts = [userLine, `本次${itemName}已扣除 ${chargeResult.costFavor || 0} 点好感度。`].filter(Boolean)
+      const parts = [userLine, quotaLine, `本次${itemName}已扣除 ${chargeResult.costFavor || 0} 点好感度。`].filter(Boolean)
       if (chargeResult.beforeFavor !== undefined && chargeResult.favor !== undefined) {
         parts.push(`扣费前：${chargeResult.beforeFavor}，扣费后：${chargeResult.favor}。`)
       } else if (chargeResult.favor !== undefined) {
@@ -2739,23 +2773,25 @@ class BaikeService {
   }
 
   async sendResult(e, forwardMsg, fallbackText = '', htmlContent = null, funcType = '') {
+    const linkCard = funcType === 'linkSummary'
     const autoFallback = Config.get('send.autoFallback', true)
-    let sendMode = this.getSendMode(funcType)
+    let sendMode = linkCard ? 'html' : this.getSendMode(funcType)
 
     while (sendMode) {
       if (sendMode === 'html' && htmlContent) {
         let imagePath = ''
         try {
-          imagePath = await this.mediaService.renderHtmlToImage(htmlContent)
+          const html = typeof htmlContent === 'function' ? htmlContent() : htmlContent
+          imagePath = await this.mediaService.renderHtmlToImage(html)
           if (imagePath && fs.existsSync(imagePath)) {
-            await this.replyResult(e, { type: 'image', file: imagePath }, 'HTML 图片', this.shouldQuoteReply(e))
+            await this.replyResult(e, { type: 'image', file: imagePath }, 'HTML 图片', this.shouldQuoteReply(e), linkCard)
             return true
           }
         } catch (error) {
           logger.warn(`[${pluginName}] HTML 发送失败：${getBriefSendError(error)}`)
         } finally {
           if (imagePath) {
-            this.mediaService.cleanupFile(imagePath, 5000)
+            this.mediaService.cleanupFile(imagePath, linkCard ? 0 : 5000)
           }
         }
       } else if (sendMode === 'forward' && Array.isArray(forwardMsg) && forwardMsg.length > 0) {
@@ -2788,7 +2824,7 @@ class BaikeService {
         }
       }
 
-      if (!autoFallback) {
+      if (linkCard || !autoFallback) {
         break
       }
 
@@ -2796,11 +2832,108 @@ class BaikeService {
     }
 
     if (fallbackText) {
-      await this.replyResult(e, fallbackText, '文本结果')
+      await this.replyResult(e, fallbackText, '文本结果', linkCard && this.shouldQuoteReply(e), linkCard)
       return true
     }
 
     return false
+  }
+
+  async sendLinkSummary(e, result, payment) {
+    const billingText = this.buildBillingText(payment, '网页总结服务', e)
+    const fallback = this.appendBillingText(linkResultText(result), billingText).replace(/\[CQ:/gi, '［CQ:')
+    await this.sendResult(e, null, fallback, () => renderLinkCard(result, this.getCardRenderOptions({
+      userId: e.user_id,
+      nickname: getVisibleName(e.sender?.card, e.sender?.nickname, e.user_id),
+      payment,
+      reason: this.getBillingReasonText(payment.reason)
+    })), 'linkSummary')
+  }
+
+  async summarizeLink(e) {
+    if (this.messageService.isBotOwnMessage(e, e) || e.isSelf) return false
+    const config = Config.get('linkSummary', {})
+    const request = matchLinkSummary(e, config)
+    if (!request) return false
+    if (request.error) {
+      await e.reply(request.error, true)
+      return true
+    }
+
+    if (!e.group_id || !e.user_id) {
+      const billing = this.linkBillingService.getConfig()
+      if (billing.enabled && !(billing.exemptMaster && this.linkBillingService.isMaster(e))) {
+        await e.reply('网页总结使用群内签到账户，请在群聊中使用。', true)
+        return true
+      }
+    }
+
+    const { manual, url } = request
+    const hash = createHash('sha256').update(url.href).digest('hex')
+    const key = this.getCacheKey('link', `${e.group_id || `private:${e.user_id}`}:${config.maxChars}:${hash}`)
+    const pending = this.linkSummaryInflight.get(key)
+    if (pending && !manual) return true
+    const cached = pending ? await pending.promise : this.tryGetCache(key, '网页总结')
+    if (pending && !cached) {
+      await e.reply('上一条网页总结未完成，请稍后重试。', true)
+      return true
+    }
+    if (cached) {
+      try {
+        await this.sendLinkSummary(e, cached, { skipped: true, reason: 'cacheHit' })
+      } catch (error) {
+        logger.warn(`[${pluginName}] 网页总结缓存发送失败：${getBriefSendError(error)}`)
+      }
+      return true
+    }
+    if (!this.apiService.isModelConfigured('summary')) {
+      if (manual) await e.reply('请先配置总结模型。', true)
+      return true
+    }
+
+    const entry = this.createDeferred()
+    this.linkSummaryInflight.set(key, entry)
+    let payment
+    let sent
+    let failure = '未能读取公开网页正文，请检查链接或引用正文使用「总结」。'
+    try {
+      const article = await this.readLink(url, config.maxChars, manual ? undefined : config.sites)
+      failure = '网页总结支付失败，请稍后重试。'
+      payment = await this.linkBillingService.charge(e, { feature: manual ? 'manualLink' : 'autoLink' })
+      if (payment.reason === 'missingContext') payment.reason = 'master'
+      if (!payment.ok) {
+        if (payment.code !== 'duplicate') await e.reply(payment.message || failure, true)
+        return true
+      }
+      failure = '网页总结失败，请稍后重试。'
+      const response = await this.apiService.callSummaryTextAPI(JSON.stringify({
+        source: article.source, title: article.title, scope: article.scope, truncated: article.truncated, text: article.text
+      }), LINK_PROMPT, { beautify: false, returnMeta: true, temperature: 0.2 })
+      const result = parseLinkResult(response?.text, article)
+      result.generatedAt = Date.now()
+      result.tokens = this.mergeUsageInfo(response.usage)?.totalTokens
+      failure = '网页总结发送失败。'
+      await this.sendLinkSummary(e, result, payment)
+      sent = result
+      this.setCache(key, result)
+      await this.linkBillingService.complete(payment, 'link_sent')
+    } catch (error) {
+      logger.warn(`[${pluginName}] ${sent ? '网页总结结算失败' : failure} (${url.hostname})：${error.cause?.code || error.code || error.name}`)
+      if (sent) return true
+      if (payment?.ok) {
+        try {
+          const refund = await this.linkBillingService.refund(payment, 'link_failed')
+          if (payment.charged || payment.usedFreeQuota) failure += refund?.ok ? '已退回本次消耗。' : '退款未确认，请联系主人。'
+        } catch {
+          failure += '退款未确认，请联系主人。'
+        }
+      }
+      if (manual || payment?.ok) await e.reply(failure, true)
+    } finally {
+      this.linkSummaryInflight.delete(key)
+      entry.resolve(sent)
+    }
+    return true
   }
 
   async search(e) {

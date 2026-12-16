@@ -877,6 +877,26 @@ const DEFAULT_CONFIG = {
       countMaster: false
     }
   },
+  linkSummary: {
+    enabled: true,
+    autoEnabled: false,
+    groups: [],
+    sites: ['weixin', 'zhihu', 'github', 'arxiv', 'sspai', 'v2ex', 'chinadaily', 'bilibili'],
+    maxChars: 16000
+  },
+  linkSummaryBilling: {
+    enabled: true,
+    itemId: 'baike:link_summary_service',
+    itemName: '网页总结服务',
+    itemAliases: ['网页总结', '链接总结', '总结一下'],
+    defaultCostFavor: 3,
+    exemptMaster: true,
+    limit: {
+      enabled: true,
+      maxUses: 20,
+      periodHours: 24
+    }
+  },
   debug: {
     enabled: false
   },

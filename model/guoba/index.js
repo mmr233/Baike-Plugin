@@ -2,6 +2,7 @@ import { pluginInfo } from './schemas/pluginInfo.js'
 import { getApiSchema } from './schemas/apiSchema.js'
 import { runtimeSchema } from './schemas/runtimeSchema.js'
 import { summarySchema } from './schemas/summarySchema.js'
+import { linkSummarySchema } from './schemas/linkSummarySchema.js'
 import { taskSchema } from './schemas/taskSchema.js'
 import { getConfigData } from './getConfigData.js'
 import { setConfigData } from './setConfigData.js'
@@ -234,6 +235,7 @@ export function supportGuoba() {
         ...getApiSchema(),
         ...runtimeSchema,
         ...summarySchema,
+        ...linkSummarySchema,
         ...taskSchema
       ],
       getConfigData,

@@ -131,6 +131,7 @@ export default class BaikeHelp extends plugin {
         desc: '可总结引用消息、合并转发、图片、视频、语音和群文件中的媒体内容。',
         list: [
           { icon: 11, title: '引用消息总结', desc: '引用任意消息后提取文本和媒体统一分析', command: '总结 + 引用消息' },
+          { icon: 15, title: '网页总结', desc: '提取公开网页正文，生成速读卡片', command: '#总结一下 https://…' },
           { icon: 12, title: '图片 / 视频总结', desc: '直接发送媒体后使用总结命令', command: '总结 + 图片/视频/语音' },
           { icon: 13, title: '语音转写总结', desc: `语音单次最多处理 ${config.fileRequest.audioMaxPerRequest} 条` },
           {

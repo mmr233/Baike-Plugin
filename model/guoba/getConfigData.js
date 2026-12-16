@@ -433,6 +433,10 @@ export async function getConfigData() {
       primaryApiKey: String(api.primaryApiKey || '').trim()
     }],
     ...modelFormConfigs,
+    linkSummary: {
+      ...config.linkSummary,
+      groups: (config.linkSummary?.groups || []).map(String)
+    },
     scheduledSummary: {
       ...config.scheduledSummary,
       groups: (config.scheduledSummary?.groups || []).map(String)

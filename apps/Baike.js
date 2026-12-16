@@ -22,6 +22,10 @@ export default class BaikeApp extends plugin {
           fnc: 'summarize'
         },
         {
+          reg: '^(?:#总结一下|[Hh][Tt][Tt][Pp][Ss]?://)',
+          fnc: 'summarizeLink'
+        },
+        {
           reg: '^.+(是什么东西|是什么|是啥|什么东西|是谁|谁)[啊呀哦噢]?$',
           fnc: 'search'
         }
@@ -38,5 +42,9 @@ export default class BaikeApp extends plugin {
 
   async summarize(e) {
     return baikeService.summarize(e)
+  }
+
+  async summarizeLink(e) {
+    return baikeService.summarizeLink(e)
   }
 }

@@ -4,3 +4,4 @@ logs/
 .DS_Store
 config/config/config.json
 data/summary_billing_usage.json
+data/link_summary_billing_usage.json*
