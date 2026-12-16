@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import undici from 'undici'
-import { describeLinkError, extractArticle, LINK_SUMMARY_REG, matchLinkSummary, parseLinkResult, readLink } from '../model/services/linkSummary.js'
+import { describeLinkError, extractArticle, LINK_SUMMARY_REG, matchLinkSummary, parseLinkResult, readLink, verifyPublicUrl } from '../model/services/linkSummary.js'
 import { renderLinkCard } from '../utils/linkCard.js'
 import SummaryBillingService from '../model/services/summaryBillingService.js'
 
@@ -62,6 +62,18 @@ test('rejects credentials, local hosts, literal IPs and nonstandard ports before
     await assert.rejects(readLink(new URL(invalid), 1000), /标准端口/)
   }
   await assert.rejects(readLink(new URL('https://example.org/article'), 1000, ['github']), /未能读取/)
+})
+
+test('browser-facing URL validation reuses the public DNS policy', async t => {
+  let addresses = ['8.8.8.8']
+  t.mock.method(dns, 'lookup', (_host, options, callback) => {
+    assert.equal(options.all, true)
+    callback(null, addresses.map(address => ({ address, family: isIP(address) })))
+  })
+
+  assert.equal((await verifyPublicUrl('https://example.org/article')).hostname, 'example.org')
+  addresses = ['127.0.0.1', '192.168.1.1']
+  await assert.rejects(verifyPublicUrl('https://example.org/article'), { code: 'LINK_DNS_NON_PUBLIC' })
 })
 
 const githubBody = `<article class="markdown-body">${'项目说明'.repeat(30)}</article>`
@@ -167,11 +179,11 @@ test('card escapes model and sender content, reflects theme, payment and cache o
   assert.throws(() => parseLinkResult('{"unavailable":true}', article))
 })
 
-function setup(t) {
+function setup(t, { withPreview = false } = {}) {
   const data = new Map()
   const mock = (target, name, fn) => t.mock.method(target, name, fn)
   mock(Config, 'getAll', () => ({ ...defaults, linkSummary: auto, send: { ...defaults.send, autoFallback: false } }))
-  mock(baike, 'tryGetCache', key => data.get(key))
+  const getCache = mock(baike, 'tryGetCache', key => data.get(key))
   mock(baike, 'setCache', (key, result) => data.set(key, result))
   mock(baike.apiService, 'isModelConfigured', () => true)
   const read = mock(baike, 'readLink', async () => article)
@@ -181,9 +193,14 @@ function setup(t) {
   const complete = mock(baike.linkBillingService, 'complete', async () => {})
   const render = mock(baike.mediaService, 'renderHtmlToImage', async () => null)
   const cleanup = mock(baike.mediaService, 'cleanupFile', () => {})
+  const capture = mock(baike.mediaService, 'captureLinkPageScreenshot', async () => ({ files: [] }))
+  const cleanupFiles = mock(baike.mediaService, 'cleanupFiles', () => {})
+  if (!withPreview) {
+    mock(baike, 'sendLinkPreview', async () => {})
+  }
   const reply = t.mock.fn(async () => true)
   const run = (overrides = {}) => baike.summarizeLink({ ...event, reply, ...overrides })
-  return { run, read, api, charge, refund, complete, render, cleanup, reply, data }
+  return { run, read, api, charge, refund, complete, render, cleanup, capture, cleanupFiles, getCache, reply, data }
 }
 
 test('automatic GitHub shares pass through until Baike handles them; explicit requests keep their reply', async t => {
@@ -292,6 +309,72 @@ test('invalid model output and failed text delivery refund the original payment 
   assert.equal(data.size, 0)
 })
 
+test('webpage preview quotes the source before the model, then clears screenshot files before the final card', async t => {
+  const { run, read, api, capture, cleanupFiles, reply } = setup(t, { withPreview: true })
+  const steps = []
+  read.mock.mockImplementation(async () => ({ ...article, pageUrl: `${url}/issues/1` }))
+  capture.mock.mockImplementation(async () => {
+    steps.push('capture')
+    return { files: [imagePath], truncated: true, capturedSegments: 1, totalSegments: 2 }
+  })
+  api.mock.mockImplementation(async () => {
+    steps.push('model')
+    return { text: answer, usage: { total_tokens: 888 } }
+  })
+  reply.mock.mockImplementation(async message => {
+    steps.push(Array.isArray(message) ? 'preview' : 'card')
+    return true
+  })
+
+  await run()
+
+  assert.deepEqual(steps, ['capture', 'preview', 'model', 'card'])
+  const preview = reply.mock.calls[0]
+  assert.equal(preview.arguments[1], true)
+  assert.equal(preview.arguments[0][0].type, 'text')
+  assert.match(preview.arguments[0][0].text, /《说明》[\s\S]*原文 120 字[\s\S]*预计阅读约 1 分钟[\s\S]*正在生成网页速读/)
+  assert.equal(preview.arguments[0][1].type, 'image')
+  assert.equal(preview.arguments[0][1].file, imagePath)
+  assert.equal(capture.mock.calls[0].arguments[0].href, `${url}/issues/1`)
+  assert.equal(cleanupFiles.mock.callCount(), 1)
+  assert.deepEqual(cleanupFiles.mock.calls[0].arguments[0], [imagePath])
+})
+
+test('cached webpage summaries still preview the page without billing or model calls', async t => {
+  const { run, api, charge, capture, getCache, reply } = setup(t, { withPreview: true })
+  const cached = {
+    ...parseLinkResult(answer, article),
+    generatedAt: Date.now(),
+    tokens: 888
+  }
+  getCache.mock.mockImplementation(() => cached)
+
+  await run({ msg: `总结${url}` })
+
+  assert.equal(capture.mock.callCount(), 1)
+  assert.equal(api.mock.callCount(), 0)
+  assert.equal(charge.mock.callCount(), 0)
+  assert.equal(reply.mock.callCount(), 2)
+  assert.match(reply.mock.calls[0].arguments[0][0].text, /正在生成网页速读/)
+  assert.match(reply.mock.calls[1].arguments[0], /项目简介[\s\S]*命中缓存/)
+})
+
+test('a failed webpage screenshot falls back to progress text and does not block the summary', async t => {
+  const { run, api, charge, capture, reply } = setup(t, { withPreview: true })
+  capture.mock.mockImplementation(async () => {
+    throw Object.assign(new Error('blocked'), { code: 'LINK_DNS_NON_PUBLIC' })
+  })
+
+  await run()
+
+  assert.equal(capture.mock.callCount(), 1)
+  assert.equal(charge.mock.callCount(), 1)
+  assert.equal(api.mock.callCount(), 1)
+  assert.equal(reply.mock.callCount(), 2)
+  assert.match(reply.mock.calls[0].arguments[0], /正在生成网页速读/)
+  assert.match(reply.mock.calls[1].arguments[0], /项目简介/)
+})
+
 test('Iris registration, free quota refund, duplicate payment and usage limit share one transaction per message', async t => {
   const billing = new SummaryBillingService(baike.linkBillingService.options)
   billing.usageDataPath = path.join(dir, 'usage.json')
@@ -332,9 +415,12 @@ test('Guoba saves and reloads the selected groups, sites and separate item price
   const { configInfo } = supportGuoba()
   assert.ok(configInfo.schemas.some(field => field.field === 'linkSummary.autoEnabled'))
   assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.githubFakeIp').defaultValue, false)
+  assert.equal(configInfo.schemas.find(field => field.field === 'linkSummary.screenshot.enabled').defaultValue, true)
   const saved = await configInfo.setConfigData({
     'linkSummary.groups': ['12345', '12345'], 'linkSummary.sites': ['github'],
-    'linkSummary.autoEnabled': true, 'linkSummary.githubFakeIp': true, 'linkSummaryBilling.defaultCostFavor': 5
+    'linkSummary.autoEnabled': true, 'linkSummary.githubFakeIp': true,
+    'linkSummary.screenshot.maxSegments': 12, 'linkSummary.screenshot.enabled': false,
+    'linkSummaryBilling.defaultCostFavor': 5
   }, { Result: { ok: () => true, error: msg => assert.fail(msg) } })
   assert.equal(saved, true)
   const config = await configInfo.getConfigData()
@@ -343,6 +429,8 @@ test('Guoba saves and reloads the selected groups, sites and separate item price
   assert.deepEqual(config.linkSummary.sites, ['github'])
   assert.equal(config.linkSummary.autoEnabled, true)
   assert.equal(config.linkSummary.githubFakeIp, true)
+  assert.equal(config.linkSummary.screenshot.maxSegments, 12)
+  assert.equal(config.linkSummary.screenshot.enabled, false)
   assert.equal(config.linkSummaryBilling.defaultCostFavor, 5)
   assert.equal(config.linkSummaryBilling.itemId, 'baike:link_summary_service')
 })

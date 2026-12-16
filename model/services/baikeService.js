@@ -2898,6 +2898,80 @@ class BaikeService {
     })), 'linkSummary')
   }
 
+  buildLinkPreviewText(article = {}, screenshot = {}) {
+    const title = String(article.title || article.host || '网页正文').trim()
+    const fullLength = Math.max(0, Math.floor(Number(article.length) || String(article.text || '').length || Number(article.readLength) || 0))
+    const readLength = Math.max(0, Math.floor(String(article.text || '').length || Number(article.readLength) || fullLength))
+    const readingMinutes = fullLength > 0 ? Math.max(1, Math.ceil(fullLength / 200)) : 0
+    const source = [article.source, article.scope].filter(Boolean).join(' · ')
+    const lines = [
+      `《${title}》`,
+      [
+        source,
+        fullLength > 0 ? `原文 ${fullLength.toLocaleString('zh-CN')} 字` : '',
+        readingMinutes > 0 ? `预计阅读约 ${readingMinutes} 分钟` : ''
+      ].filter(Boolean).join(' · ')
+    ]
+
+    if (article.truncated && readLength > 0) {
+      lines.push(`正文较长，本次将前 ${readLength.toLocaleString('zh-CN')} 字交给模型。`)
+    }
+    if (screenshot?.truncated) {
+      lines.push(`页面较长，已发送前 ${screenshot.capturedSegments || 0} / ${screenshot.totalSegments || 0} 张截图。`)
+    }
+
+    lines.push('正在生成网页速读，请稍候…')
+    return lines.filter(Boolean).join('\n')
+  }
+
+  getCachedLinkArticle(result = {}) {
+    return {
+      title: result.title,
+      host: result.host,
+      source: result.source,
+      scope: result.scope,
+      length: result.length,
+      readLength: result.readLength,
+      truncated: result.truncated
+    }
+  }
+
+  async sendLinkPreview(e, url, article, config = {}, options = {}) {
+    const screenshotConfig = config?.screenshot || {}
+    let screenshot = { files: [] }
+    let screenshotFiles = []
+    let previewText = this.buildLinkPreviewText(article)
+
+    try {
+      if (screenshotConfig.enabled !== false) {
+        screenshot = await this.mediaService.captureLinkPageScreenshot(url, {
+          ...screenshotConfig,
+          autoSites: options.autoSites,
+          githubFakeIp: config.githubFakeIp === true
+        }) || { files: [] }
+        screenshotFiles = Array.isArray(screenshot.files)
+          ? screenshot.files.filter(file => file && fs.existsSync(file))
+          : []
+      }
+
+      previewText = this.buildLinkPreviewText(article, screenshot)
+      const message = [
+        { type: 'text', text: previewText },
+        ...screenshotFiles.map(file => ({ type: 'image', file }))
+      ]
+      await this.replyResult(e, message, '网页预览', this.shouldQuoteReply(e))
+    } catch (error) {
+      logger.warn(`[${pluginName}] 网页总结预览发送失败（${url.hostname}）：${error?.code || error?.name || 'Error'}`)
+      try {
+        await this.replyResult(e, previewText, '网页总结进度', this.shouldQuoteReply(e))
+      } catch (fallbackError) {
+        logger.warn(`[${pluginName}] 网页总结进度发送失败（${url.hostname}）：${fallbackError?.code || fallbackError?.name || 'Error'}`)
+      }
+    } finally {
+      this.mediaService.cleanupFiles(screenshotFiles)
+    }
+  }
+
   async summarizeLink(e) {
     return withTokenUsage(() => this.runLinkSummary(e))
   }
@@ -2933,6 +3007,9 @@ class BaikeService {
     }
     if (cached) {
       try {
+        await this.sendLinkPreview(e, url, this.getCachedLinkArticle(cached), config, {
+          autoSites: manual ? undefined : config.sites
+        })
         await this.sendLinkSummary(e, cached, { skipped: true, reason: 'cacheHit' })
       } catch (error) {
         logger.warn(`[${pluginName}] 网页总结缓存发送失败：${getBriefSendError(error)}`)
@@ -2961,6 +3038,10 @@ class BaikeService {
         return true
       }
       failure = '网页总结失败，请稍后重试。'
+      const previewUrl = article.pageUrl ? new URL(article.pageUrl) : url
+      await this.sendLinkPreview(e, previewUrl, article, config, {
+        autoSites: manual ? undefined : config.sites
+      })
       const response = await this.apiService.callSummaryTextAPI(JSON.stringify({
         source: article.source, title: article.title, scope: article.scope, truncated: article.truncated, text: article.text
       }), styleSummary(LINK_PROMPT, persona), { beautify: false, returnMeta: true, temperature: 0.2 })

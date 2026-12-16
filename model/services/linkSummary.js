@@ -47,7 +47,7 @@ export function describeLinkError(error) {
   return detail.includes('LINK_DNS_FAKE_IP') ? `${detail}（DNS 返回 198.18.0.0/15，请检查代理 Fake-IP 设置）` : detail
 }
 
-function siteOf(url) {
+export function getLinkSite(url) {
   return Object.keys(LINK_SITES).find(key => LINK_SITES[key].path.test(url.hostname + url.pathname))
 }
 
@@ -58,6 +58,41 @@ export function checkPublicUrl(url) {
     throw readError('LINK_URL_BLOCKED', '只支持使用标准端口的公开 HTTP(S) 网页。')
   }
   url.hash = ''
+  return url
+}
+
+// Resolve a URL through the same public-address policy used by the text reader.
+// Consumers that own their own networking stack can pin the returned address.
+export async function resolvePublicUrl(value, { githubFakeIp = false } = {}) {
+  const url = value instanceof URL ? new URL(value.href) : new URL(String(value || ''))
+  checkPublicUrl(url)
+
+  const { default: ipaddr } = await import('ipaddr.js')
+  const trustedGithubHost = githubFakeIp && url.protocol === 'https:' && getLinkSite(url) === 'github'
+    ? url.hostname
+    : null
+  const lookup = publicLookup(ipaddr, trustedGithubHost)
+
+  const addresses = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(readError('LINK_DNS_TIMEOUT')), 5000)
+    lookup(url.hostname, { all: true }, (error, result) => {
+      clearTimeout(timer)
+      if (error) {
+        reject(error)
+        return
+      }
+
+      resolve(Array.isArray(result) ? result : [])
+    })
+  })
+
+  return { url, addresses }
+}
+
+// Check the DNS result before handing a URL to another network client, such as
+// Chromium. This shares the same public-address policy used by the text reader.
+export async function verifyPublicUrl(value, options = {}) {
+  const { url } = await resolvePublicUrl(value, options)
   return url
 }
 
@@ -77,7 +112,7 @@ export function matchLinkSummary(event, config) {
   }
   try {
     const url = checkPublicUrl(new URL(value))
-    const site = siteOf(url)
+    const site = getLinkSite(url)
     if (!manual && (!site || !config.sites?.includes(site) || (site === 'weixin' && url.pathname === '/s' && !url.search))) return null
     if (site === 'arxiv' && url.pathname.startsWith('/pdf/')) {
       url.pathname = url.pathname.replace(/^\/pdf\//, '/abs/').replace(/\.pdf$/, '')
@@ -114,7 +149,7 @@ function publicLookup(ipaddr, fakeIpHost) {
 
 async function fetchPage(url, signal, githubFakeIp, readme = false) {
   const [{ default: undici }, { default: ipaddr }] = await Promise.all([import('undici'), import('ipaddr.js')])
-  const trusted = readme ? url.hostname === 'api.github.com' : siteOf(url) === 'github'
+  const trusted = readme ? url.hostname === 'api.github.com' : getLinkSite(url) === 'github'
   const fakeIpHost = githubFakeIp && trusted && url.protocol === 'https:' ? url.hostname : null
   const dispatcher = new undici.Agent({
     connect: { lookup: publicLookup(ipaddr, fakeIpHost), timeout: 10000, rejectUnauthorized: true }
@@ -157,27 +192,30 @@ async function fetchPage(url, signal, githubFakeIp, readme = false) {
 
 export async function readLink(url, maxChars, autoSites, githubFakeIp = false) {
   const signal = AbortSignal.timeout(18000)
-  const github = siteOf(url) === 'github'
+  const github = getLinkSite(url) === 'github'
   const allowFakeIp = githubFakeIp === true && url.protocol === 'https:' && github
   // Never substitute a repository README for a file, issue, PR or other page.
   const repo = github && /^\/([\w-]+\/[\w.-]+)\/?$/.exec(url.pathname)?.[1]
   for (let redirects = 0; redirects <= 4; redirects += 1) {
     checkPublicUrl(url)
-    if (autoSites && !autoSites.includes(siteOf(url))) throw readError('LINK_SITE_BLOCKED')
+    if (autoSites && !autoSites.includes(getLinkSite(url))) throw readError('LINK_SITE_BLOCKED')
     try {
       const page = await fetchPage(url, signal, allowFakeIp)
       if (page.location) {
         url = new URL(page.location, url)
         continue
       }
-      return await extractArticle(page.html, url, maxChars, page.plain)
+      return {
+        ...await extractArticle(page.html, url, maxChars, page.plain),
+        pageUrl: url.href
+      }
     } catch (error) {
       if (!repo || redirects > 0 || signal.aborted) throw error
       const api = new URL(`https://api.github.com/repos/${repo}/readme`)
       try {
         const { html } = await fetchPage(api, signal, allowFakeIp, true)
         const article = await extractArticle(html, url, maxChars)
-        return { ...article, title: `GitHub - ${repo}`, scope: 'README' }
+        return { ...article, title: `GitHub - ${repo}`, scope: 'README', pageUrl: url.href }
       } catch (fallbackError) {
         throw Object.assign(new AggregateError([error, fallbackError], READ_ERROR), { code: 'LINK_GITHUB_README_FAILED' })
       }
@@ -189,7 +227,7 @@ export async function readLink(url, maxChars, autoSites, githubFakeIp = false) {
 const clean = value => String(value || '').replace(/\s+/g, ' ').trim()
 
 export async function extractArticle(html, url, maxChars, plain = false) {
-  const site = siteOf(url)
+  const site = getLinkSite(url)
   let title = ''
   let body = html
   let scope = ''

@@ -889,7 +889,15 @@ const DEFAULT_CONFIG = {
     githubFakeIp: false,
     groups: [],
     sites: ['weixin', 'zhihu', 'github', 'arxiv', 'sspai', 'v2ex', 'chinadaily', 'bilibili'],
-    maxChars: 16000
+    maxChars: 16000,
+    screenshot: {
+      enabled: true,
+      width: 960,
+      segmentHeight: 2400,
+      maxSegments: 8,
+      timeoutMs: 20000,
+      waitMs: 1200
+    }
   },
   linkSummaryBilling: {
     enabled: true,
