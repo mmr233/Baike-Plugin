@@ -10,6 +10,7 @@ import { debugLog } from '../debug.js'
 import { beautifyText, extractKeyword } from '../../utils/text.js'
 import { sleep } from '../../utils/common.js'
 import { requestWebSearch } from './webSearch.js'
+import { recordTokenUsage } from './tokenUsage.js'
 
 const execFile = promisify(execFileCallback)
 const DEFAULT_CONNECT_TIMEOUT_MS = 30000
@@ -286,40 +287,21 @@ function normalizeUsageObject(usage = null) {
     return null
   }
 
-  const promptTokens = Number(
-    usage.prompt_tokens
-      ?? usage.promptTokens
-      ?? usage.input_tokens
-      ?? usage.inputTokens
-      ?? usage.promptTokenCount
-      ?? usage.cachedContentTokenCount
-      ?? 0
-  ) || 0
-  const completionTokens = Number(
-    usage.completion_tokens
-      ?? usage.completionTokens
-      ?? usage.output_tokens
-      ?? usage.outputTokens
-      ?? usage.candidatesTokenCount
-      ?? 0
-  ) || 0
-  const totalTokens = Number(
-    usage.total_tokens
-      ?? usage.totalTokens
-      ?? usage.totalTokenCount
-      ?? (promptTokens + completionTokens)
-      ?? 0
-  ) || 0
-
-  if (promptTokens <= 0 && completionTokens <= 0 && totalTokens <= 0) {
-    return null
+  const count = value => {
+    const numeric = Number(value)
+    return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : null
   }
-
-  return {
-    promptTokens,
-    completionTokens,
-    totalTokens
+  let promptTokens = count(usage.prompt_tokens ?? usage.promptTokens ?? usage.input_tokens ?? usage.inputTokens ?? usage.promptTokenCount ?? usage.cachedContentTokenCount)
+  let completionTokens = count(usage.completion_tokens ?? usage.completionTokens ?? usage.output_tokens ?? usage.outputTokens ?? usage.candidatesTokenCount)
+  // Claude reports cache reads/writes separately; Gemini already includes cached prompts.
+  if (promptTokens !== null && usage.input_tokens != null) {
+    promptTokens += (count(usage.cache_read_input_tokens) || 0) + (count(usage.cache_creation_input_tokens) || 0)
   }
+  if (promptTokens !== null && usage.promptTokenCount != null) promptTokens += count(usage.toolUsePromptTokenCount) || 0
+  if (completionTokens !== null && usage.candidatesTokenCount != null) completionTokens += count(usage.thoughtsTokenCount) || 0
+  const totalTokens = count(usage.total_tokens ?? usage.totalTokens ?? usage.totalTokenCount
+    ?? (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null))
+  return totalTokens ? { promptTokens, completionTokens, totalTokens } : null
 }
 
 function extractResponseUsage(json = {}) {
@@ -795,6 +777,7 @@ function buildEndpointRequest(candidate = {}, messages = [], options = {}, reque
     group: 'default',
     messages,
     stream,
+    ...(stream && options.includeStreamUsage !== false ? { stream_options: { include_usage: true } } : {}),
     temperature,
     top_p: topP
   }
@@ -965,7 +948,7 @@ function buildStreamResponseJson(state = {}) {
     || stripReasoningText(state.snapshotText)
     || stripReasoningText(dedupeStrings(state.rawTextParts || []).join('\n'))
   const citations = dedupeStrings(state.citations || [])
-  const usage = extractResponseUsage(state.lastChunk || {}) || state.usage
+  const usage = state.usage
   const message = {
     role: 'assistant',
     content
@@ -2373,7 +2356,13 @@ class ApiService {
       }
 
       state.lastChunk = chunk
-      state.usage = state.usage || extractResponseUsage(chunk)
+      // Claude sends input at message_start and cumulative output at message_delta.
+      if (chunk.type === 'message_start' || chunk.type === 'message_delta') {
+        state.messageUsage = { ...state.messageUsage, ...chunk.message?.usage, ...chunk.usage }
+        state.usage = normalizeUsageObject(state.messageUsage)
+      } else {
+        state.usage = extractResponseUsage(chunk) || state.usage
+      }
       pushCitationUrls(chunk, state.citations)
 
       const deltaText = extractStreamDeltaText(chunk)
@@ -2469,28 +2458,46 @@ class ApiService {
             messageCount: Array.isArray(messages) ? messages.length : 0
           })
 
-          const endpointRequest = buildEndpointRequest(candidate, messages, options, actualRequestMode)
-
-          const fetchOptions = {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(candidate.endpointType === 'anthropic-messages'
-                ? { 'x-api-key': candidate.apiKey }
-                : candidate.endpointType === 'gemini-native'
-                  ? { Authorization: `Bearer ${candidate.apiKey}`, 'x-goog-api-key': candidate.apiKey }
-                  : { Authorization: `Bearer ${candidate.apiKey}` }),
-              ...endpointRequest.headers
-            },
-            body: JSON.stringify(endpointRequest.payload),
-            signal: controller.signal
-          }
+          let endpointRequest = buildEndpointRequest(candidate, messages, options, actualRequestMode)
+          const endpointUrl = appendEndpointPath(candidate.baseUrl, candidate.endpointType, candidate.model, actualRequestMode)
           const dispatcher = await this.getFetchDispatcher(connectTimeout)
-          if (dispatcher) {
-            fetchOptions.dispatcher = dispatcher
+          const createFetchOptions = request => {
+            const fetchOptions = {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(candidate.endpointType === 'anthropic-messages'
+                  ? { 'x-api-key': candidate.apiKey }
+                  : candidate.endpointType === 'gemini-native'
+                    ? { Authorization: `Bearer ${candidate.apiKey}`, 'x-goog-api-key': candidate.apiKey }
+                    : { Authorization: `Bearer ${candidate.apiKey}` }),
+                ...request.headers
+              },
+              body: JSON.stringify(request.payload),
+              signal: controller.signal
+            }
+            if (dispatcher) fetchOptions.dispatcher = dispatcher
+            return fetchOptions
           }
+          let response = await fetch(endpointUrl, createFetchOptions(endpointRequest))
 
-          const response = await fetch(appendEndpointPath(candidate.baseUrl, candidate.endpointType, candidate.model, actualRequestMode), fetchOptions)
+          // Some OpenAI-compatible relays implement streaming but reject the optional
+          // usage flag. Retry the rejected request once without that extension.
+          if (!response.ok && endpointRequest.payload.stream_options && response.status === 400) {
+            const responseText = await response.text()
+            if (/(?:stream[_\s-]?options|include[_\s-]?usage|unknown(?:\s+request)?\s+field)/i.test(responseText)) {
+              endpointRequest = buildEndpointRequest(candidate, messages, {
+                ...options,
+                includeStreamUsage: false
+              }, actualRequestMode)
+              response = await fetch(endpointUrl, createFetchOptions(endpointRequest))
+            } else {
+              const error = new Error(`HTTP ${response.status}: ${responseText.slice(0, 200)}`)
+              error.status = response.status
+              error.retryable = this.isRetryableStatus(response.status)
+              throw error
+            }
+          }
 
           if (!response.ok) {
             const text = await response.text()
@@ -2534,9 +2541,11 @@ class ApiService {
             preview: extractResponseText(result.json).slice(0, 200)
           })
 
+          const usage = extractResponseUsage(result.json)
+          recordTokenUsage(usage)
           return {
             ...result,
-            usage: extractResponseUsage(result.json),
+            usage,
             candidate: {
               index: candidateIndex + 1,
               total: validCandidates.length,

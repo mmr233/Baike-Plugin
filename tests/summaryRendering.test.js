@@ -449,6 +449,21 @@ test('highlight user ID prevents matching another user with identical content', 
   assert.match(result.highlights[0].avatar, /nk=10001$/)
 })
 
+test('group summary input replaces invisible nicknames with QQ IDs', () => {
+  const result = baikeService.buildGroupMessageInput([{
+    user_id: '10001',
+    nickname: '\u200B',
+    card: '\u3164',
+    rawNickname: '\u2800',
+    timestamp: 1784865300,
+    text: '这是一条普通消息',
+    isPlainText: true
+  }], {}, { enabled: false })
+
+  assert.match(result.messageTexts, /\[10001\] 10001: 这是一条普通消息/)
+  assert.doesNotMatch(result.messageTexts, /\u200B|\u3164|\u2800/)
+})
+
 test('highlight message index resolves the original message directly', () => {
   const parsed = {
     highlights: [{
@@ -813,6 +828,52 @@ test('highlight mentions stay inline while preserving message line breaks', () =
   assert.match(paragraph, /你好<span class="mention-prefix">@<\/span><span class="user-chip"/)
   assert.match(paragraph, /<\/span><\/span>，看看<span class="user-chip"/)
   assert.match(paragraph, /<\/span><\/span>。<br>下一行。/)
+})
+
+test('highlight authors use avatar chips and fall back to QQ IDs for invisible names', () => {
+  const html = generateGroupSummaryHTML('群聊总结', {
+    highlights: [{
+      userId: '10001',
+      sender: '\u200B',
+      time: '20:00',
+      content: '这是一条重点消息'
+    }]
+  }, {
+    userMap: {
+      10001: {
+        userId: '10001',
+        nickname: '\u200B',
+        avatar: 'https://q1.qlogo.cn/g?b=qq&s=0&nk=10001'
+      }
+    }
+  })
+
+  const meta = html.match(/<div class="quote-meta">([\s\S]*?)<\/div>/)?.[1]
+  assert.ok(meta)
+  assert.match(meta, /class="quote-author user-chip"/)
+  assert.match(meta, /class="user-chip-avatar" src="https:\/\/q1\.qlogo\.cn\/g\?b=qq&amp;s=0&amp;nk=10001"/)
+  assert.match(meta, /class="user-chip-name">10001<\/span>/)
+  assert.doesNotMatch(html, /class="quote-avatar"/)
+})
+
+test('topic contributor chips keep avatars when an invisible nickname falls back to QQ ID', () => {
+  const html = generateGroupSummaryHTML('群聊总结', {
+    topics: [{ topic: '讨论', contributors: ['10001'] }]
+  }, {
+    userMap: {
+      10001: {
+        userId: '10001',
+        nickname: '\u200B',
+        avatar: 'https://q1.qlogo.cn/g?b=qq&s=0&nk=10001'
+      }
+    }
+  })
+
+  const contributors = html.match(/<div class="topic-contributors">([\s\S]*?)<\/div>/)?.[1]
+  assert.ok(contributors)
+  assert.match(contributors, /class="topic-contributor user-chip"/)
+  assert.match(contributors, /class="user-chip-avatar" src="https:\/\/q1\.qlogo\.cn\/g\?b=qq&amp;s=0&amp;nk=10001"/)
+  assert.match(contributors, /class="user-chip-name">10001<\/span>/)
 })
 
 test('topic contributor chips have no template whitespace', () => {

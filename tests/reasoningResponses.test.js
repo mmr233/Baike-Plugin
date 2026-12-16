@@ -194,3 +194,45 @@ test('request pipeline logs and returns only the final answer', async () => {
     Config.get = originalGet
   }
 })
+
+test('OpenAI streams request usage and gracefully retry older compatible relays', async () => {
+  const service = new ApiService()
+  const originalFetch = globalThis.fetch
+  const requests = []
+  service.getModelConfigCandidates = () => [{
+    valid: true,
+    label: 'test',
+    source: 'primary',
+    model: 'test-model',
+    baseUrl: 'https://provider.example/v1',
+    apiKey: 'test-key',
+    endpointType: 'openai-chat',
+    requestMode: 'stream',
+    timeoutMs: 5000,
+    connectTimeoutMs: 5000,
+    retryCount: 0
+  }]
+  service.getFetchDispatcher = async () => null
+  globalThis.fetch = async (_url, options) => {
+    requests.push(JSON.parse(options.body))
+    if (requests.length === 1) {
+      return new Response('Unknown field: stream_options', { status: 400 })
+    }
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"final answer"}}]}\n\n' +
+      'data: {"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}\n\n' +
+      'data: [DONE]\n\n',
+      { headers: { 'content-type': 'text/event-stream' } }
+    )
+  }
+
+  try {
+    const result = await service.callSummaryTextAPI('input', null, { beautify: false, returnMeta: true })
+    assert.equal(result.text, 'final answer')
+    assert.deepEqual(result.usage, { promptTokens: 12, completionTokens: 8, totalTokens: 20 })
+    assert.deepEqual(requests[0].stream_options, { include_usage: true })
+    assert.equal(requests[1].stream_options, undefined)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

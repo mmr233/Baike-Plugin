@@ -6,6 +6,20 @@ const summarySchemaRaw = [
     label: '总结与媒体'
   },
   {
+    field: 'summaryStyle',
+    label: '总结人物风格',
+    component: 'Select',
+    defaultValue: 'hutao',
+    bottomHelpMessage: '适用于群聊、群友、内容和网页总结。自定义只读取本地配置 prompt.summaryPersona，留空时使用原提示词。',
+    componentProps: {
+      options: [
+        { label: '胡桃 · 短句冷幽默', value: 'hutao' },
+        { label: '中性 · 原提示词', value: 'neutral' },
+        { label: '自定义 · 本地预设', value: 'custom' }
+      ]
+    }
+  },
+  {
     field: 'fileRequest.imageMaxPerRequest',
     label: '单次图片上限',
     bottomHelpMessage: '单批图片过多会让请求体变大，部分接口网关更容易 ECONNRESET；建议 6-10',

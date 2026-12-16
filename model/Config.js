@@ -906,7 +906,9 @@ const DEFAULT_CONFIG = {
   debug: {
     enabled: false
   },
+  summaryStyle: 'hutao',
   prompt: {
+    summaryPersona: '',
     search: `你是一个信息整理助手。请将搜索结果整理成JSON格式，要求：
 1. 只包含两个字段：详细信息、总结
 2. 详细信息：对象格式，按类别分组整理，必须尽可能全面，保留原文至少70%以上的关键信息

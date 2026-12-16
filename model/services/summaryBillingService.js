@@ -1,8 +1,10 @@
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import Config from '../Config.js'
 import { debugLog } from '../debug.js'
 import { pluginName, pluginRoot } from '../constant.js'
+import { getTokenUsage } from './tokenUsage.js'
 
 const IRIS_SHOP_MODULE_PATH = '../../../Iris-Sign-Plugin/model/index.js'
 const BILLING_PLUGIN_ID = 'baike'
@@ -518,7 +520,8 @@ class SummaryBillingService {
           limitCount: 0,
           desc: this.options.desc,
           enabled: true,
-          ...(this.options.useIrisPayment ? { allowDirectCharge: true, unit: '次' } : {}),
+          allowDirectCharge: true,
+          unit: '次',
           sellable: true,
           rewardable: false,
           pluginId: BILLING_PLUGIN_ID,
@@ -654,30 +657,38 @@ class SummaryBillingService {
       )
     }
 
-    if (this.options.useIrisPayment) {
-      // Iris resolves discounted prices and prepaid inventory atomically, even at zero favor.
-      if (!Shop.payItem || !Shop.refundTransaction) {
-        return this.attachUsageResult({ ok: false, message: '请更新 Iris 签到插件以支持网页总结支付。' }, usageReservation)
+    const metered = item.billingMode === 'metered'
+    const supportsPreview = Shop.previewPayment && Shop.payItem && Shop.refundTransaction
+    if (metered || this.options.useIrisPayment || supportsPreview) {
+      if (metered && context.cacheHit) {
+        return { ok: true, skipped: true, reason: 'cacheHit', charged: false, userName, usageReservation }
       }
-      const idempotencyKey = `${BILLING_PLUGIN_ID}:${this.options.serviceKey}:${e.group_id}:${e.user_id}:${e.message_id || Date.now()}`
+      if (metered && !/^tokens?$/i.test(String(item.unit || '').trim())) {
+        return this.attachUsageResult({ ok: false, message: `${item.name}按量计费仅支持 Token 单位，请检查 Iris 商城配置。` }, usageReservation)
+      }
+      if (!Shop.payItem || !Shop.refundTransaction || (metered && !supportsPreview)) {
+        return this.attachUsageResult({ ok: false, message: `请更新 Iris 签到插件以支持${config.featureName}支付。` }, usageReservation)
+      }
+      const options = {
+        pluginId: BILLING_PLUGIN_ID, source: pluginName, groupId: e.group_id, userId: e.user_id,
+        itemId: item.id, consumeInventoryFirst: true, serviceId: item.id, serviceName: item.name,
+        respectBaseEnable: config.respectIrisBaseEnable,
+        idempotencyKey: `${BILLING_PLUGIN_ID}:${this.options.serviceKey}:${e.group_id}:${e.user_id}:${e.message_id || randomUUID()}`,
+        meta: { messageId: e.message_id, feature: context.feature || this.options.defaultFeature, cacheHit: Boolean(context.cacheHit) }
+      }
+      const pending = {
+        ok: true, charged: false, groupId: e.group_id, userId: e.user_id, item, userName, usageReservation,
+        pendingPayment: { Shop, options, metered }
+      }
+      // Only older Iris versions and explicitly billable cache hits pay immediately.
+      if (!supportsPreview || context.cacheHit) return this.settle(pending, null)
       try {
-        const payment = await Shop.payItem({
-          pluginId: BILLING_PLUGIN_ID, source: pluginName, groupId: e.group_id, userId: e.user_id,
-          itemId: item.id, count: 1, consumeInventoryFirst: true, serviceId: item.id, serviceName: item.name,
-          respectBaseEnable: config.respectIrisBaseEnable, idempotencyKey,
-          meta: { messageId: e.message_id, feature: context.feature }
-        })
-        if (payment.code === 'idempotent_replay' || payment.code === 'already_refunded') {
-          return this.attachUsageResult({ ok: false, code: 'duplicate', message: '该条网页总结已处理。' }, usageReservation)
-        }
-        if (!payment.ok) return this.attachUsageResult(payment, usageReservation)
-        const charged = Boolean(payment.usedInventory || payment.costFavor > 0)
-        return {
-          ...payment, item: payment.item || item, userName, usageReservation,
-          charged, reason: charged ? '' : payment.usedFreeQuota ? 'freeQuota' : 'free'
-        }
+        // The minimum quote checks eligibility only. No funds are held until payItem.
+        const quote = await Shop.previewPayment({ ...options, ...(metered ? { quantity: 1 } : { count: 1 }) })
+        if (!quote.ok) return this.attachUsageResult(quote, usageReservation)
+        return pending
       } catch (error) {
-        await this.cancelUsageReservation(usageReservation, 'payment_error')
+        await this.cancelUsageReservation(usageReservation, 'preview_error')
         throw error
       }
     }
@@ -847,7 +858,52 @@ class SummaryBillingService {
     }
   }
 
+  async settle(charge, usage = getTokenUsage()) {
+    if (!charge?.pendingPayment) return charge
+    const { Shop, options, metered } = charge.pendingPayment
+    delete charge.pendingPayment
+    const reject = async (code, message) => {
+      Object.assign(charge, { ok: false, code, message, usageFinalized: true })
+      await this.cancelUsageReservation(charge.usageReservation, code)
+      return charge
+    }
+    if (metered && (usage?.incomplete || !Number.isSafeInteger(usage?.totalTokens) || usage.totalTokens <= 0)) {
+      return reject('usage_missing', '模型未返回完整 Token 用量，无法按量结算，本次未扣费。')
+    }
+    try {
+      const item = Shop.getItemById ? Shop.getItemById(options.itemId) : charge.item
+      if (!item || (item.billingMode === 'metered') !== metered || (metered && item.unit !== charge.item.unit)) {
+        return reject('item_changed', '商城商品计费方式已变更，本次未扣费，请重试。')
+      }
+      const payment = await Shop.payItem({
+        ...options,
+        ...(metered ? { quantity: usage.totalTokens } : { count: 1 }),
+        meta: { ...options.meta, ...(usage ? { tokenUsage: usage } : {}) }
+      })
+      if (['idempotent_replay', 'already_refunded'].includes(payment.code)) {
+        return reject('duplicate', `该条${this.options.featureName}已处理。`)
+      }
+      if (!payment.ok) return reject(payment.code || 'charge_failed', payment.message || '商城结算失败，请稍后再试。')
+      const charged = Boolean(payment.usedInventory || payment.costFavor > 0)
+      return Object.assign(charge, payment, {
+        item: payment.item || item, irisPayment: true, charged,
+        reason: charged ? '' : payment.usedFreeQuota ? 'freeQuota' : 'free',
+        ...(usage ? { tokenUsage: usage } : {})
+      })
+    } catch (error) {
+      await reject('payment_error', '商城结算异常，请检查交易记录。')
+      throw error
+    }
+  }
+
   async refund(chargeResult, reason = this.options.defaultFailureReason) {
+    if (chargeResult?.pendingPayment) {
+      if (this.getConfig().chargeFailed) await this.settle(chargeResult)
+      else {
+        delete chargeResult.pendingPayment
+        chargeResult.reason = 'failed'
+      }
+    }
     try {
       await this.markFailedUsage(chargeResult, reason)
     } catch (error) {
@@ -866,8 +922,8 @@ class SummaryBillingService {
 
     const refundSource = `${pluginName}:${this.options.refundSourcePrefix}`
     const refundIdempotencyKey = `${BILLING_PLUGIN_ID}:${this.options.refundSourcePrefix}:${chargeResult.transactionId || chargeResult.localTransactionId || Date.now()}`
-    if (this.options.useIrisPayment && !Shop.refundTransaction) return null
-    const refund = this.options.useIrisPayment ? Shop.refundTransaction : Shop.refundServiceCharge
+    if (chargeResult.irisPayment && !Shop.refundTransaction) return null
+    const refund = chargeResult.irisPayment ? Shop.refundTransaction : Shop.refundServiceCharge
     const result = typeof refund === 'function'
       ? await refund.call(Shop, {
         pluginId: BILLING_PLUGIN_ID,

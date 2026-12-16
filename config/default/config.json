@@ -206,7 +206,9 @@
   "debug": {
     "enabled": false
   },
+  "summaryStyle": "hutao",
   "prompt": {
+    "summaryPersona": "",
     "search": "你是一个信息整理助手。请将搜索结果整理成JSON格式，要求：\n1. 只包含两个字段：详细信息、总结\n2. 详细信息：对象格式，按类别分组整理，必须尽可能全面，保留原文至少70%以上的关键信息\n3. 总结：一段简洁的总结性文字\n4. 只输出JSON，不要使用markdown代码块",
     "summaryDefault": "你是一个智能助手。请对用户提供的内容进行全面分析和总结。\n\n重要要求：\n1. 直接输出纯文本，不要使用任何markdown格式\n2. 使用简洁清晰的中文表达\n3. 可以使用\"•\"符号作为列表项\n4. 段落之间用空行分隔",
     "summaryImageAppend": "\n\n注意：用户已经上传了{count}张图片，请直接分析这些图片内容。",

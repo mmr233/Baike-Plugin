@@ -71,15 +71,18 @@ function normalizeUsageInfo(usage = null) {
   return {
     promptTokens,
     completionTokens,
-    totalTokens
+    totalTokens,
+    incomplete: usage.incomplete === true
   }
 }
 
 function renderJournalFooter(meta = {}) {
   const usage = normalizeUsageInfo(meta.usage)
+  const generatedAt = formatFooterTime(meta.generatedAt)
   const items = [
     getFooterText(),
-    usage ? `上下文 Token ${usage.totalTokens.toLocaleString('en-US')}` : ''
+    generatedAt ? `生成 ${generatedAt}` : '',
+    usage ? `上下文 Token ${usage.totalTokens.toLocaleString('en-US')}${usage.incomplete ? '（部分）' : ''}` : ''
   ].filter(Boolean)
 
   return `
@@ -184,20 +187,33 @@ function getUserChipDataByName(name = '', options = {}) {
   }
 }
 
+function renderUserChipData(user = {}, options = {}, extraClasses = []) {
+  const userId = String(user?.userId || user?.user_id || '').trim()
+  const name = getVisibleName(user?.name, user?.nickname, user?.card, userId, '匿名')
+  const avatar = String(user?.avatar || '').trim()
+  const displayName = getUserChipDisplayName(name, options)
+  const classes = [
+    ...extraClasses,
+    'user-chip',
+    options.mini ? 'mini' : ''
+  ].filter(Boolean).join(' ')
+  const title = userId ? `${name} (${userId})` : name
+
+  return [
+    `<span class="${classes}" title="${escapeHtml(title)}">`,
+    avatar ? `<img class="user-chip-avatar" src="${escapeHtml(avatar)}" alt="">` : '',
+    `<span class="user-chip-name">${escapeHtml(displayName)}</span>`,
+    '</span>'
+  ].join('')
+}
+
 function renderUserChip(userId = '', options = {}) {
   const user = getUserChipData(userId, options)
   if (!user) {
     return escapeHtml(userId)
   }
 
-  const miniClass = options.mini ? ' mini' : ''
-  const displayName = getUserChipDisplayName(user.name, options)
-  return [
-    `<span class="user-chip${miniClass}" title="${escapeHtml(`${user.name} (${user.userId})`)}">`,
-    user.avatar ? `<img class="user-chip-avatar" src="${escapeHtml(user.avatar)}" alt="">` : '',
-    `<span class="user-chip-name">${escapeHtml(displayName)}</span>`,
-    '</span>'
-  ].join('')
+  return renderUserChipData(user, options)
 }
 
 function renderUserChipByName(name = '', options = {}) {
@@ -207,14 +223,40 @@ function renderUserChipByName(name = '', options = {}) {
     return label ? `<span class="topic-contributor">${escapeHtml(label)}</span>` : ''
   }
 
-  const miniClass = options.mini ? ' mini' : ''
-  const displayName = getUserChipDisplayName(user.name, options)
-  return [
-    `<span class="topic-contributor user-chip${miniClass}" title="${escapeHtml(`${user.name} (${user.userId})`)}">`,
-    user.avatar ? `<img class="user-chip-avatar" src="${escapeHtml(user.avatar)}" alt="">` : '',
-    `<span class="user-chip-name">${escapeHtml(displayName)}</span>`,
-    '</span>'
-  ].join('')
+  return renderUserChipData(user, options, ['topic-contributor'])
+}
+
+function getHighlightUserChipData(item = {}, options = {}) {
+  const userId = String(item?.userId || item?.user_id || '').trim()
+  const byUserId = userId ? getUserChipData(userId, options) : null
+  if (byUserId) {
+    return {
+      ...byUserId,
+      avatar: item?.avatar || byUserId.avatar,
+      name: getVisibleName(byUserId.name, item?.sender, item?.nickname, item?.name, userId)
+    }
+  }
+
+  const byName = getUserChipDataByName(item?.sender || item?.nickname || item?.name, options)
+  if (byName) {
+    return {
+      ...byName,
+      avatar: item?.avatar || byName.avatar
+    }
+  }
+
+  const fallbackName = getVisibleName(item?.sender, item?.nickname, item?.name, userId, '匿名')
+  const fallbackAvatar = String(item?.avatar || '').trim()
+  return fallbackName || fallbackAvatar
+    ? { userId, name: fallbackName, avatar: fallbackAvatar }
+    : null
+}
+
+function renderHighlightAuthorChip(item = {}, options = {}) {
+  const user = getHighlightUserChipData(item, options)
+  return user
+    ? renderUserChipData(user, options, ['quote-author'])
+    : '<span class="quote-author">匿名</span>'
 }
 
 function getUserAliasEntries(options = {}) {
@@ -905,10 +947,9 @@ function renderHighlightSection(highlights = [], isMemberMode = false, options =
     content: items.map(item => `
       <div class="quote-card">
         <div class="quote-body">
-          ${item.avatar ? `<img class="quote-avatar" src="${escapeHtml(item.avatar)}" alt="">` : ''}
           <div class="quote-main">
             <div class="quote-meta">
-              <span class="quote-author">${escapeHtml(item.sender || '匿名')}</span>
+              ${renderHighlightAuthorChip(item, options)}
               <span>${escapeHtml(item.time || '')}</span>
             </div>
             <div class="quote-content">${renderRichTextHtml(item.content || '', options)}</div>
